@@ -1,12 +1,12 @@
 {
-  "updated_at": "2026-12-27T14:29:08.046Z",
+  "updated_at": "2026-12-27T14:32:26.770Z",
   "source": "cloudflare-durable-object-rsi",
   "architecture": "USV Sim Lab native RK4 (50Hz) + SensorSuite (TS) × marine-autonomy WASM (NDJSON in-memory bridge, TCP-equivalent)",
   "anti_cheat": "Decision layer consumes SensorObservation-derived fields only; truth used solely for metrics and NED/WGS84 conversion.",
   "generation": 3,
   "gen_completed": 2,
-  "total_episodes": 510,
-  "sim_hours": 18.57,
+  "total_episodes": 690,
+  "sim_hours": 25.22,
   "mut_scale": 0.1708,
   "hard_archive_size": 34,
   "last_generation_promoted": false,
@@ -67,7 +67,72 @@
     "loiter_gain": 0.14,
     "final_direct_bearing_m": 0
   },
-  "validation_last_draw": [],
+  "validation_last_draw": [
+    {
+      "label": "champion",
+      "summary": {
+        "n": 30,
+        "safety_pass": 30,
+        "strict_all": 29,
+        "final_wp_reached": 26,
+        "strict_goal": 25,
+        "native_pass": 29,
+        "collisions_episodes": 0,
+        "fence_episodes": 0,
+        "mean_max_xte_m": 47.1,
+        "mean_min_range_m": 163.4,
+        "mean_reward": 156.75,
+        "valScore": 194.667,
+        "fail_codes": {
+          "xte": 1,
+          "goal": 4
+        }
+      }
+    },
+    {
+      "label": "challenger_1_cand1",
+      "summary": {
+        "n": 30,
+        "safety_pass": 29,
+        "strict_all": 28,
+        "final_wp_reached": 25,
+        "strict_goal": 23,
+        "native_pass": 29,
+        "collisions_episodes": 0,
+        "fence_episodes": 0,
+        "mean_max_xte_m": 51.9,
+        "mean_min_range_m": 166.7,
+        "mean_reward": 150.75,
+        "valScore": 186.5,
+        "fail_codes": {
+          "xte": 1,
+          "goal": 5,
+          "cpa": 1
+        }
+      }
+    },
+    {
+      "label": "challenger_2_cand3",
+      "summary": {
+        "n": 30,
+        "safety_pass": 29,
+        "strict_all": 29,
+        "final_wp_reached": 26,
+        "strict_goal": 25,
+        "native_pass": 30,
+        "collisions_episodes": 0,
+        "fence_episodes": 0,
+        "mean_max_xte_m": 45.3,
+        "mean_min_range_m": 163.5,
+        "mean_reward": 153.26,
+        "valScore": 191.333,
+        "fail_codes": {
+          "goal": 4,
+          "cpa": 1
+        }
+      }
+    }
+  ],
   "usv30_monitor_last": {
     "n": 30,
     "safety_pass": 30,

@@ -1,7 +1,7 @@
 # Rust marine-autonomy × USV Sim Lab 云端 RSI 训练经验总结
 
-> 自动维护于 Cloudflare Durable Objects 持续自迭代闭环。更新时间：2026-12-27T14:29:08.046Z
-> 当前完成代数：**第 2 代**；累计仿真评测：**510 局**（物理仿真时长约 **18.6 小时**）。
+> 自动维护于 Cloudflare Durable Objects 持续自迭代闭环。更新时间：2026-12-27T14:32:26.770Z
+> 当前完成代数：**第 2 代**；累计仿真评测：**690 局**（物理仿真时长约 **25.2 小时**）。
 > 在线仓库：https://github.com/huq3344/marine-autonomy-rsi（每次晋升或手动同步自动原子提交）。
 
 ## 当前冠军参数（13 个有效 LabConfig 基因）
