@@ -23,7 +23,7 @@ function ghJson(method, endpoint, body) {
 function walk(dir, prefix = '') {
   const out = [];
   for (const name of fs.readdirSync(dir).sort()) {
-    if (['.git', '.wrangler', 'node_modules', 'target', 'dist_test'].includes(name)) continue;
+    if (['.git', '.wrangler', 'node_modules', 'target', 'dist_test', 'dist-supervisor', 'artifacts'].includes(name)) continue;
     const full = path.join(dir, name);
     const rel = prefix ? `${prefix}/${name}` : name;
     if (fs.statSync(full).isDirectory()) out.push(...walk(full, rel));
@@ -58,7 +58,7 @@ const treeBody = refSha
   : { tree: treeItems };
 const tree = ghJson('POST', `repos/${REPO}/git/trees`, treeBody);
 const commit = ghJson('POST', `repos/${REPO}/git/commits`, {
-  message: 'feat: initial marine-autonomy-rsi cloud lab (Workers WASM + DO + Pages + GitHub sync)',
+  message: process.argv[2] || 'feat: update marine-autonomy-rsi cloud lab',
   tree: tree.sha,
   parents: refSha ? [refSha] : [],
 });

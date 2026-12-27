@@ -29,6 +29,9 @@
           <button id="pauseBtn" class="btn btn-warn">⏸ 暂停</button>
           <button id="syncBtn" class="btn btn-ghost">⇅ 立即同步 GitHub</button>
         </div>
+        <div class="btn-row">
+          <a class="btn btn-live" href="./supervisor/" target="_blank" rel="noopener">🌐 3D 实时监督台 · 团队直播大屏 ↗</a>
+        </div>
         <div class="gh-line" id="ghLine">
           <span>GitHub 参数库：</span>
           <a id="ghRepoLink" href="https://github.com/huq3344/marine-autonomy-rsi" target="_blank" rel="noopener">huq3344/marine-autonomy-rsi</a>
@@ -101,6 +104,7 @@
         <div class="btn-row">
           <button id="injectBtn" class="btn btn-primary">＋ 注入到训练池</button>
           <button id="previewBtn" class="btn btn-accent">⚡ 立即云端试跑并对比轨迹</button>
+          <button id="live3dBtn" class="btn btn-live" title="生成一局 AI 随机场景并推送到团队 3D 实时监督台">🌐 随机一局 → 3D 直播</button>
         </div>
         <div class="hint" id="injectMsg">注入的场景将在下一代准备训练批次时混入（最多占 25% 槽位），若触发失败则进入硬例档案继续对抗演化。</div>
         <div id="injectedList" class="inj-list"></div>

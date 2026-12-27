@@ -839,12 +839,16 @@ function emptySummary30(): RunSummary {
 
 export function summarizeSpecForUi(sc: any) {
   return {
-    id: sc.id, name: sc.name, family: sc.family, model: sc.model,
+    id: sc.id, name: sc.name, family: sc.family, category: sc.category, description: sc.description, model: sc.model,
     duration_s: sc.duration_s, target_speed_ms: sc.target_speed_ms,
-    waypoints: sc.waypoints, targets_count: sc.targets?.length ?? 0,
+    origin: sc.origin, ownship_init: sc.ownship_init, env: sc.env,
+    waypoints: sc.waypoints, no_go_zones: sc.no_go_zones ?? [], targets: sc.targets ?? [],
+    targets_count: sc.targets?.length ?? 0,
     no_go_count: sc.no_go_zones?.length ?? 0,
+    scheduled_faults: sc.scheduled_faults ?? [],
     faults: (sc.scheduled_faults ?? []).map((f: any) => f.type),
     pass_criteria: sc.pass_criteria,
+    lineage: sc.lineage,
     tag: sc.lineage?.tag,
   };
 }

@@ -44,6 +44,8 @@ input:focus, select:focus { border-color: var(--cyan); }
 .btn:disabled { opacity: .55; cursor: not-allowed; transform: none; }
 .btn-primary { background: linear-gradient(135deg, #0284c7, #0d9488); }
 .btn-accent { background: linear-gradient(135deg, #2563eb, #7c3aed); }
+.btn-live { background: linear-gradient(135deg, #059669, #0284c7); color: #fff; display: inline-flex; align-items: center; justify-content: center; text-decoration: none; }
+.btn-live:hover { text-decoration: none; }
 .btn-warn { background: #5b3a12; border-color: #92400e; color: #fde68a; }
 .btn-ghost { background: #132842; border-color: var(--border); }
 .btn-sm { padding: 6px 11px; font-size: 12px; }

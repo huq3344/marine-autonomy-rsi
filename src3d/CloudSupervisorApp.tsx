@@ -1,0 +1,593 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { Twin3DView } from '@usv/components/Twin3DView';
+import { NauticalChartCanvas } from '@usv/components/NauticalChartCanvas';
+
+import type {
+  AutopilotDecision,
+  EnvState,
+  FaultType,
+  NedPoint,
+  NoGoPolygon,
+  SensorObservation,
+  SimState,
+  TargetState,
+  Wgs84Coord,
+} from '@usv/sim/types';
+import type { Twin3DSnapshot } from '@usv/twin3d/contract';
+
+interface ChartPack {
+  origin: Wgs84Coord;
+  obs: SensorObservation;
+  simState: SimState;
+  decision: AutopilotDecision;
+  targets: TargetState[];
+  est_trail: NedPoint[];
+  depth_m: number | null;
+}
+
+type ViewMode = 'split' | 'chart' | 'twin3d';
+
+interface RustPack {
+  desired_heading_deg: number;
+  desired_speed_ms: number;
+  rudder_deg: number;
+  thrust_pct: number;
+  limited: boolean;
+  limit_reason: string;
+  behavior: string;
+  l4_state: string;
+  rule: string | null;
+  risk: string;
+  plan_min_d: number;
+  xte_m: number;
+  wp_index: number;
+  gnss_spoofed: boolean;
+  failsafe: boolean;
+  explanation: string;
+  objectives: { waypoint: number; speed: number; cpa: number; colregs: number; fuel: number; smooth: number };
+}
+
+interface MetaInfo {
+  scenario_id: string;
+  scenario_name: string;
+  duration_s: number;
+  min_cpa_m: number;
+  max_xte_m: number;
+  expected_rule: string | null;
+  speed_mult: number;
+  auto_cycle: boolean;
+  paused: boolean;
+  completed: boolean;
+  manual_faults: FaultType[];
+  mock_rudder_hold: boolean;
+  pass_now: boolean;
+  rule_cited_live: boolean;
+  live: { min_range_m: number; max_xte_m: number; collisions: number; fence_breaches: number };
+  family?: string; model?: string; tag?: string;
+  mode?: 'ai_random' | 'usv30';
+  family_filter?: string; fault_filter?: string; intensity?: number;
+  use_latest_champion?: boolean; viewers?: number;
+  applied_gene?: Record<string, number | string>;
+  champion_gene?: Record<string, number | string>;
+  rsi_gen_completed?: number; rsi_updated_at?: string; champion_is_latest?: boolean;
+  session_stats?: { episodes: number; safetyPass: number; goalPass: number };
+}
+
+interface ResultMsg {
+  scenario_id: string;
+  scenario_name: string;
+  sim_time_s: number;
+  min_range_m: number;
+  max_xte_m: number;
+  collisions: number;
+  fence_breaches: number;
+  native_pass: boolean;
+  safety_pass: boolean;
+  final_wp_reached: boolean;
+  rules: string[];
+  family?: string; final_wp_reached?: boolean; final_direct_bearing_m?: number;
+}
+
+
+const FAMILIES_META = [
+  ['R1_track_env', 'R1 开阔循迹/流风'], ['R2_colregs_single', 'R2 单船 COLREGs'], ['R3_multi_ship', 'R3 多船密集交叉'],
+  ['R4_narrow_channel', 'R4 狭窄航道/禁航'], ['R5_fishing_farm', 'R5 渔区/养殖障碍'], ['R6_sensor_act_fault', 'R6 传感器/执行器故障'],
+  ['R7_adversarial_turn', 'R7 非合作机动对抗'], ['R8_fog_high_sea', 'R8 浓雾/恶劣海况'], ['R9_mmg_mismatch', 'R9 MMG 模型失配'],
+] as const;
+const FAMILY_LABELS: Record<string, string> = Object.fromEntries(FAMILIES_META);
+const FAULT_OPTIONS = [
+  ['none', '不强制附加故障'], ['gnss_loss', 'GNSS 丢失'], ['gnss_drift', 'GNSS 漂移'], ['gnss_spoof', 'GNSS 欺骗'],
+  ['ais_silence', 'AIS 静默'], ['ais_ghost', 'AIS 幽灵船'], ['ais_mmsi_jump', 'MMSI 跳变'], ['radar_fail', '雷达失效'],
+  ['rudder_jam', '舵机卡死'], ['rudder_slow', '舵机迟滞'], ['thrust_decay', '推力衰减'], ['link_loss', '通信断链'],
+] as const;
+const FAULT_ZH: Record<string, string> = Object.fromEntries(FAULT_OPTIONS.map(([k, v]) => [k, v]));
+
+const GENE_LABELS: Array<[string, string]> = [
+  ['final_direct_bearing_m', '末点直指半径'], ['loiter_enter_m', '末段减速距离'], ['loiter_gain', '减速增益'],
+  ['loiter_min_spd_m', '最小泊位速'], ['xte_lead_m', 'XTE 前视距'], ['xte_max_corr_deg', '最大修正角'],
+  ['rule_side_penalty', '规则侧惩罚'], ['heading_kp', '航向 Kp'], ['thrust_kp', '推力 Kp'],
+  ['nogo_guard_m', '禁航保护距'], ['clearance_pref_m', '偏好净距'], ['wp_capture_m', '捕获半径'], ['wp_pass_margin_m', '过点裕度'],
+];
+const V6_DEFAULTS: Record<string, number> = {
+  final_direct_bearing_m: 0, loiter_enter_m: 50, loiter_gain: 0.14, loiter_min_spd_m: 16,
+  xte_lead_m: 90, xte_max_corr_deg: 25, rule_side_penalty: 35, heading_kp: 1.75, thrust_kp: 35,
+  nogo_guard_m: 25, clearance_pref_m: 62, wp_capture_m: 26, wp_pass_margin_m: 10,
+};
+
+function riskColor(r: string): string {
+  if (r === 'CRITICAL') return 'bg-rose-950 text-rose-300 border-rose-500/60';
+  if (r === 'WARNING') return 'bg-amber-950 text-amber-300 border-amber-500/60';
+  if (r === 'CAUTION') return 'bg-yellow-950/80 text-yellow-200 border-yellow-500/50';
+  return 'bg-emerald-950/80 text-emerald-300 border-emerald-500/40';
+}
+
+function Bar({ label, value, min, max, color = 'bg-cyan-400', unit = '' }: { label: string; value: number; min: number; max: number; color?: string; unit?: string }) {
+  const pct = Math.max(0, Math.min(100, ((value - min) / (max - min || 1)) * 100));
+  return (
+    <div>
+      <div className="flex justify-between text-[11px] font-mono text-slate-300 mb-0.5">
+        <span>{label}</span>
+        <span>{value.toFixed(1)}{unit}</span>
+      </div>
+      <div className="h-1.5 bg-[#131C2E] rounded overflow-hidden">
+        <div className={`h-full ${color} transition-all duration-100`} style={{ width: `${pct}%` }} />
+      </div>
+    </div>
+  );
+}
+
+export function CloudSupervisorApp() {
+  const [snapshot, setSnapshot] = useState<Twin3DSnapshot | null>(null);
+  const [chart, setChart] = useState<ChartPack | null>(null);
+  const [viewMode, setViewMode] = useState<ViewMode>(() => {
+    const v = new URLSearchParams(location.search).get('view');
+    return v === 'chart' || v === 'twin3d' ? v : 'split';
+  });
+  const [showLayers, setShowLayers] = useState({
+    trails: true,
+    cpa: true,
+    sensorGhost: true,
+    safetyRings: true,
+    prediction: true,
+  });
+  const [rust, setRust] = useState<RustPack | null>(null);
+  const [meta, setMeta] = useState<MetaInfo | null>(null);
+  const [results, setResults] = useState<ResultMsg[]>([]);
+  const [scenarioCatalog, setScenarioCatalog] = useState<any[]>([]);
+  const [injFamily, setInjFamily] = useState<string>('random');
+  const [injFault, setInjFault] = useState<string>('none');
+  const [injIntensity, setInjIntensity] = useState<number>(0.55);
+  const [copied, setCopied] = useState(false);
+  const [showGenes, setShowGenes] = useState(true);
+  const [conn, setConn] = useState<'connecting' | 'open' | 'closed'>('connecting');
+  const wsRef = useRef<WebSocket | null>(null);
+  const [initialPreset] = useState<'day' | 'dusk' | 'night' | 'fog'>(() => {
+    const p = new URLSearchParams(location.search).get('preset');
+    return p === 'dusk' || p === 'night' || p === 'fog' ? p : 'day';
+  });
+
+  useEffect(() => {
+    let closed = false;
+    const connect = () => {
+      if (closed) return;
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const customWs = new URLSearchParams(location.search).get('ws');
+      const ws = new WebSocket(customWs || `${proto}//${location.host}/ws3d`);
+      wsRef.current = ws;
+      ws.onopen = () => setConn('open');
+      ws.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === 'frame') {
+            setSnapshot(msg.snapshot);
+            if (msg.chart) setChart(msg.chart);
+            setRust(msg.rust);
+            setMeta(msg.meta);
+            if (Array.isArray(msg.catalog)) setScenarioCatalog(msg.catalog);
+            if (Array.isArray(msg.live_results)) setResults(msg.live_results);
+          } else if (msg.type === 'result') {
+            setResults((prev) => [msg.result as ResultMsg, ...prev].slice(0, 12));
+          }
+        } catch { /* ignore malformed frame */ }
+      };
+      ws.onclose = () => {
+        setConn('closed');
+        setTimeout(connect, 1500);
+      };
+    };
+    connect();
+    return () => {
+      closed = true;
+      wsRef.current?.close();
+    };
+  }, []);
+
+  const send = (obj: Record<string, unknown>) => {
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify(obj));
+    }
+  };
+
+  const toggleFault = (ft: FaultType) => {
+    const cur = meta?.manual_faults ?? [];
+    const next = cur.includes(ft) ? cur.filter((f) => f !== ft) : [...cur, ft];
+    send({ type: 'set_faults', faults: next });
+  };
+
+  const switchView = (mode: ViewMode) => {
+    setViewMode(mode);
+    const u = new URL(location.href);
+    if (mode === 'split') u.searchParams.delete('view');
+    else u.searchParams.set('view', mode);
+    window.history.replaceState(null, '', u.toString());
+  };
+
+  const layerLabels: Array<{ key: keyof typeof showLayers; label: string }> = [
+    { key: 'trails', label: '航迹' },
+    { key: 'cpa', label: 'CPA连线' },
+    { key: 'sensorGhost', label: 'GNSS观测残影' },
+    { key: 'safetyRings', label: '安全圈' },
+    { key: 'prediction', label: '预测矢量' },
+  ];
+
+  const estDevM = chart
+    ? Math.hypot(
+        chart.decision.est_north_m - chart.simState.north_m,
+        chart.decision.est_east_m - chart.simState.east_m,
+      )
+    : 0;
+
+  return (
+    <div className="h-screen w-screen flex flex-col bg-[#080C14] text-slate-100 overflow-hidden">
+      <header className="h-12 shrink-0 border-b border-[#1E293B] bg-[#0B111D] flex items-center justify-between px-4">
+        <div className="flex items-center gap-3">
+          <span className="text-sm font-semibold tracking-wide text-cyan-300">云端 3D 实时监督台 · 联合数字孪生实验室</span>
+          <span className="text-xs text-slate-400 hidden xl:inline">Rust marine-autonomy WASM (NDJSON 内存桥) × USV Sim Lab (RK4 50Hz / 传感器故障 / 3D 海浪) · 最新训练冠军参数驱动</span>
+        </div>
+        <div className="flex items-center gap-2 text-xs">
+          <button
+            onClick={() => {
+              navigator.clipboard?.writeText(location.origin + '/supervisor/').then(() => { setCopied(true); setTimeout(() => setCopied(false), 2000); });
+            }}
+            className="px-2.5 py-1 rounded border border-cyan-700/60 bg-cyan-950/40 text-cyan-200 text-[11px] cursor-pointer"
+          >
+            {copied ? '✓ 分享链接已复制' : `复制团队链接（在线 ${meta?.viewers ?? 0} 人）`}
+          </button>
+          <a href="/" target="_blank" className="px-2.5 py-1 rounded border border-emerald-700/60 bg-emerald-950/30 text-emerald-200 text-[11px] hover:border-emerald-500">
+            AI 注入训练控制台 ↗
+          </a>
+          <span className={`px-2 py-1 rounded border text-[11px] font-mono ${conn === 'open' ? 'border-emerald-500/50 text-emerald-300 bg-emerald-950/40' : 'border-rose-500/50 text-rose-300 bg-rose-950/40'}`}>
+            {conn === 'open' ? '● 云端 Rust WASM 在环在线' : conn === 'connecting' ? '● 正在连接云端 3D 仿真…' : '● 连接断开，自动重连中…'}
+          </span>
+        </div>
+      </header>
+
+      {/* AI 场景生成与最新冠军参数控制条（默认 AI 随机生成新场景，绝不只循环 30 场景） */}
+      <div className="shrink-0 border-b border-[#1E293B] bg-[#0D1626] px-3 py-2 flex flex-wrap items-center gap-2 text-[11px]">
+        <div className="flex items-center gap-1 mr-1">
+          <button
+            onClick={() => send({ type: 'set_live_options', mode: 'ai_random', immediate: true })}
+            className={`px-2.5 py-1 rounded border cursor-pointer font-semibold ${meta?.mode !== 'usv30' ? 'bg-cyan-950 border-cyan-500 text-cyan-200' : 'bg-[#131C2E] border-slate-700 text-slate-400'}`}
+          >AI 随机新场景</button>
+          <button
+            onClick={() => send({ type: 'set_live_options', mode: 'usv30', immediate: true })}
+            className={`px-2 py-1 rounded border cursor-pointer ${meta?.mode === 'usv30' ? 'bg-amber-950 border-amber-500 text-amber-200' : 'bg-[#131C2E] border-slate-700 text-slate-400'}`}
+            title="仅用于团队对照演示；默认使用 AI 随机新场景"
+          >USV-30 对照</button>
+        </div>
+        <select value={injFamily} onChange={(e) => setInjFamily(e.target.value)} className="bg-[#08101E] border border-slate-700 rounded px-2 py-1 text-slate-200 text-[11px]">
+          <option value="random">族：课程权重随机</option>
+          {FAMILIES_META.map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+        </select>
+        <select value={injFault} onChange={(e) => setInjFault(e.target.value)} className="bg-[#08101E] border border-slate-700 rounded px-2 py-1 text-slate-200 text-[11px]">
+          {FAULT_OPTIONS.map(([k, v]) => <option key={k} value={k}>故障：{v}</option>)}
+        </select>
+        <label className="flex items-center gap-1.5 text-slate-400">
+          强度 <input type="range" min="0.1" max="1" step="0.05" value={injIntensity} onChange={(e) => setInjIntensity(Number(e.target.value))} className="w-16 accent-cyan-500" />
+          <span className="font-mono text-cyan-300 w-7">{injIntensity.toFixed(2)}</span>
+        </label>
+        <button
+          onClick={() => send({ type: 'next_random', family: injFamily, fault: injFault, intensity: injIntensity })}
+          className="px-3 py-1 rounded bg-gradient-to-r from-sky-600 to-teal-600 text-white font-semibold cursor-pointer hover:brightness-110"
+        >🎲 立即生成下一局 AI 场景</button>
+        <button
+          onClick={() => send({ type: 'set_live_options', autoCycle: !(meta?.auto_cycle ?? true) })}
+          className={`px-2.5 py-1 rounded border cursor-pointer ${meta?.auto_cycle ?? true ? 'bg-cyan-950 border-cyan-500 text-cyan-200' : 'bg-[#131C2E] border-slate-700 text-slate-300'}`}
+        >自动连播新随机场景: {(meta?.auto_cycle ?? true) ? '开' : '关'}</button>
+        <div className="h-4 w-px bg-slate-700 mx-1 hidden md:block" />
+        <label className="flex items-center gap-1.5 text-slate-300 cursor-pointer">
+          <input type="checkbox" checked={meta?.use_latest_champion ?? true} onChange={(e) => send({ type: 'set_live_options', useLatestChampion: e.target.checked })} className="accent-emerald-500" />
+          每局自动采用最新训练冠军
+        </label>
+        <button
+          onClick={() => send({ type: 'apply_latest_champion' })}
+          className="px-2.5 py-1 rounded border border-emerald-600/70 bg-emerald-950/50 text-emerald-200 cursor-pointer hover:bg-emerald-900/50"
+          title="用 RsiTrainer 当前最新冠军基因重跑当前场景"
+        >⚡ 立即应用最新冠军重跑本局</button>
+        <div className="ml-auto flex items-center gap-1 text-[10px] font-mono">
+          <span className="text-slate-400 mr-1">速度</span>
+          {[0.5, 1, 2, 4, 8].map((sp) => (
+            <button key={sp} onClick={() => send({ type: 'set_speed', value: sp })}
+              className={`px-1.5 py-0.5 rounded border cursor-pointer ${meta?.speed_mult === sp ? 'border-cyan-500 text-cyan-200 bg-cyan-950/50' : 'border-slate-700 text-slate-400'}`}>{sp}x</button>
+          ))}
+        </div>
+      </div>
+
+      <div className="flex-1 min-h-0 flex">
+        <div className="flex-1 min-w-0 flex flex-col">
+          {/* View switcher + ECDIS layer controls */}
+          <div className="h-11 shrink-0 border-b border-[#1E293B] bg-[#0B111D] px-3 flex items-center justify-between gap-2 flex-wrap">
+            <div className="flex items-center gap-1.5 text-[11px]">
+              <span className="text-slate-400 mr-1 hidden xl:inline">主视图：</span>
+              {([
+                ['split', '分屏同显（海图 + 3D）'],
+                ['chart', '电子海图 ECDIS'],
+                ['twin3d', '3D 海浪视图'],
+              ] as Array<[ViewMode, string]>).map(([mode, label]) => (
+                <button
+                  key={mode}
+                  onClick={() => switchView(mode)}
+                  className={`px-2.5 py-1 rounded border cursor-pointer transition-colors ${
+                    viewMode === mode
+                      ? 'bg-cyan-950 border-cyan-500 text-cyan-200 font-semibold'
+                      : 'bg-[#131C2E] border-slate-700 text-slate-300 hover:border-cyan-600'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            {viewMode !== 'twin3d' && (
+              <div className="flex items-center gap-3 text-[11px] text-slate-300">
+                {layerLabels.map((it) => (
+                  <label key={it.key} className="flex items-center gap-1 cursor-pointer select-none whitespace-nowrap">
+                    <input
+                      type="checkbox"
+                      checked={showLayers[it.key]}
+                      onChange={(e) => setShowLayers({ ...showLayers, [it.key]: e.target.checked })}
+                      className="accent-cyan-500"
+                    />
+                    <span>{it.label}</span>
+                  </label>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="flex-1 min-h-0 flex">
+            {viewMode !== 'twin3d' && (
+              <div className="flex-1 min-w-0 flex flex-col border-r border-[#1E293B]">
+                <div className="h-8 shrink-0 px-2.5 bg-[#0E1522] border-b border-[#1E293B] flex items-center justify-between text-[11px] font-mono text-slate-300 gap-2 overflow-hidden whitespace-nowrap">
+                  <span className="text-cyan-300 font-semibold">电子海图 / ECDIS 态势</span>
+                  <span className="text-slate-400 hidden lg:inline">
+                    水深 {chart?.depth_m != null ? `${chart.depth_m.toFixed(1)}m` : '—'} · 估计位置偏差 {estDevM.toFixed(1)}m
+                  </span>
+                  <span className="text-rose-300/90 hidden xl:inline">粉色十字=GNSS观测 · 青色船=真值</span>
+                </div>
+                <div className="flex-1 min-h-0 flex flex-col overflow-hidden" data-testid="lab-chart-pane">
+                  {snapshot && chart ? (
+                    <NauticalChartCanvas
+                      simState={chart.simState}
+                      obs={chart.obs}
+                      decision={chart.decision}
+                      env={snapshot.env as EnvState}
+                      origin={chart.origin}
+                      waypoints={snapshot.waypoints as NedPoint[]}
+                      targets={chart.targets as TargetState[]}
+                      noGoZones={snapshot.no_go_zones as NoGoPolygon[]}
+                      ownTrail={snapshot.own_trail as NedPoint[]}
+                      replayFrame={null}
+                      toolMode="pan"
+                      onAddWaypoint={() => {}}
+                      onAddObstacle={() => {}}
+                      showLayers={showLayers}
+                    />
+                  ) : (
+                    <div className="flex-1 flex items-center justify-center text-slate-400 text-xs">
+                      正在加载电子海图数据…
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {viewMode !== 'chart' && (
+              <div className="flex-1 min-w-0 flex flex-col">
+                <div className="h-8 shrink-0 px-2.5 bg-[#0E1522] border-b border-[#1E293B] flex items-center justify-between text-[11px] font-mono text-slate-300">
+                  <span className="text-cyan-300 font-semibold">3D 数字孪生海浪视图</span>
+                  <span className="text-slate-500 hidden md:inline">与海图共享同一 50 Hz 物理状态</span>
+                </div>
+                <div className="flex-1 min-h-0 flex flex-col relative">
+                  {snapshot ? (
+                    <Twin3DView
+                      snapshot={snapshot}
+                      scenarios={(scenarioCatalog.length ? scenarioCatalog : [{ id: meta?.scenario_id ?? 'current', name: meta?.scenario_name ?? 'AI 场景' }]) as any}
+                      scenarioId={meta?.scenario_id ?? ''}
+                      onSelectScenario={(id) => send({ type: 'select_scenario', id })}
+                      isRunning={!(meta?.paused ?? false)}
+                      onToggleRun={() => send({ type: 'toggle_pause' })}
+                      onReset={() => send({ type: 'reset' })}
+                      speedMult={meta?.speed_mult ?? 1}
+                      onChangeSpeed={(sp) => send({ type: 'set_speed', value: sp })}
+                      manualFaults={meta?.manual_faults ?? []}
+                      onToggleFault={toggleFault}
+                      onTriggerStrongGust={() => send({ type: 'gust' })}
+                      replayCount={0}
+                      replayIndex={null}
+                      onScrubReplay={() => {}}
+                      isMockMode={false}
+                      onToggleMockMode={() => {}}
+                      onStepStarboard20={() => send({ type: 'toggle_mock_rudder' })}
+                      mockRudderHold={meta?.mock_rudder_hold ?? false}
+                      initialPreset={initialPreset}
+                      initialCamera="orbit"
+                    />
+                  ) : (
+                    <div className="flex-1 flex items-center justify-center text-slate-400 text-sm">
+                      正在等待 Rust 自动驾驶大脑与仿真物理引擎的首帧数据…
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+
+        <aside className="w-[360px] shrink-0 border-l border-[#1E293B] bg-[#0A0F1A] overflow-y-auto p-3 space-y-3">
+          {meta && rust && (
+            <>
+              <section className="rounded border border-cyan-500/30 bg-[#0C182B] p-3 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-cyan-200">当前 3D 场景与冠军参数</span>
+                  <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-cyan-950 text-cyan-300 border border-cyan-700/50">
+                    RSI 已训完 {meta.rsi_gen_completed ?? 0} 代
+                  </span>
+                </div>
+                <div className="text-[11px] text-slate-300 font-medium leading-snug">{meta.scenario_name}</div>
+                <div className="flex flex-wrap gap-1 text-[10px] font-mono">
+                  <span className="px-1.5 py-0.5 rounded bg-[#131C2E] text-cyan-300">{FAMILY_LABELS[meta.family ?? ''] ?? meta.family}</span>
+                  <span className="px-1.5 py-0.5 rounded bg-[#131C2E] text-slate-300">{meta.model}</span>
+                  <span className="px-1.5 py-0.5 rounded bg-[#131C2E] text-slate-400">#{meta.tag}</span>
+                </div>
+                <div className="flex items-center justify-between text-[10px]">
+                  <span className={meta.champion_is_latest ? 'text-emerald-300' : 'text-amber-300'}>
+                    {meta.champion_is_latest ? '✓ 本局正使用最新训练冠军参数' : '↻ 训练中已有更新冠军（下局自动应用或点此应用）'}
+                  </span>
+                </div>
+                <button onClick={() => setShowGenes(!showGenes)} className="w-full text-left text-[10px] text-cyan-300/90 hover:text-cyan-200 cursor-pointer py-0.5">
+                  {showGenes ? '▾ 收起 13 个生效基因（对比 v6 默认）' : '▸ 展开 13 个生效基因'}
+                </button>
+                {showGenes && meta.applied_gene && (
+                  <div className="grid grid-cols-2 gap-1 font-mono text-[10px]">
+                    {GENE_LABELS.map(([k, label]) => {
+                      const v = Number(meta.applied_gene?.[k] ?? 0);
+                      const base = V6_DEFAULTS[k] ?? v;
+                      const changed = Math.abs(v - base) > 1e-4;
+                      return (
+                        <div key={k} className={`flex justify-between px-1.5 py-0.5 rounded ${changed ? 'bg-cyan-950/50 border border-cyan-800/40' : 'bg-[#0B111D]'}`} title={k}>
+                          <span className="text-slate-400">{label}</span>
+                          <span className={changed ? 'text-cyan-200 font-semibold' : 'text-slate-300'}>{v}</span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+                {meta.session_stats && (
+                  <div className="text-[10px] font-mono text-slate-400 pt-1 border-t border-slate-800 flex justify-between">
+                    <span>直播已完成 {meta.session_stats.episodes} 局新场景</span>
+                    <span>安全 {meta.session_stats.safetyPass} · 到港 {meta.session_stats.goalPass}</span>
+                  </div>
+                )}
+              </section>
+
+              <section className="rounded border border-[#1E293B] bg-[#0E1522] p-3 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-slate-200">Rust 自动驾驶决策核心</span>
+                  <span className={`px-2 py-0.5 rounded border text-[10px] font-mono ${riskColor(rust.risk)}`}>{rust.risk}</span>
+                </div>
+                <div className="grid grid-cols-2 gap-2 text-[11px] font-mono">
+                  <div className="bg-[#0B111D] p-2 rounded border border-slate-800">
+                    <div className="text-slate-500 text-[10px]">COLREGs 状态机</div>
+                    <div className="text-cyan-300 font-semibold truncate" title={rust.l4_state}>{rust.l4_state}</div>
+                  </div>
+                  <div className="bg-[#0B111D] p-2 rounded border border-slate-800">
+                    <div className="text-slate-500 text-[10px]">引用规则</div>
+                    <div className="text-amber-200 truncate" title={rust.rule ?? 'none'}>{rust.rule ?? '—'}</div>
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-1.5 text-[10px] font-mono">
+                  <span className="px-1.5 py-0.5 bg-[#131C2E] rounded text-slate-300">{rust.behavior}</span>
+                  {rust.gnss_spoofed && <span className="px-1.5 py-0.5 bg-rose-950 border border-rose-500/50 rounded text-rose-200">GNSS 欺骗拒绝·DR 推算</span>}
+                  {rust.failsafe && <span className="px-1.5 py-0.5 bg-rose-900 rounded text-white">链路中断保护停船</span>}
+                  {meta.expected_rule && (
+                      <span className={`px-1.5 py-0.5 rounded border ${meta.rule_cited_live ? 'border-emerald-500/50 text-emerald-300 bg-emerald-950/40' : 'border-slate-700 text-slate-400'}`}>
+                        期望规则 {meta.expected_rule}: {meta.rule_cited_live ? '已引用 ✓' : '待触发'}
+                      </span>
+                  )}
+                </div>
+              </section>
+
+              <section className="rounded border border-[#1E293B] bg-[#0E1522] p-3 space-y-2">
+                <div className="flex justify-between items-center text-xs font-semibold text-slate-200">
+                  <span>使命安全仪表（实时真值评分）</span>
+                  <span className={`text-[11px] font-mono ${meta.pass_now ? 'text-emerald-400' : 'text-rose-400'}`}>
+                    {meta.pass_now ? '✓ 严格安全达标中' : '✗ 偏离安全包线'}
+                  </span>
+                </div>
+                <div className="grid grid-cols-3 gap-1.5 text-center font-mono">
+                  <div className="bg-[#0B111D] rounded p-1.5 border border-slate-800">
+                    <div className="text-[10px] text-slate-500">最小实距</div>
+                    <div className={`text-sm font-bold ${meta.live.min_range_m < meta.min_cpa_m ? 'text-rose-400' : 'text-emerald-300'}`}>{meta.live.min_range_m.toFixed(1)}m</div>
+                    <div className="text-[9px] text-slate-500">要求 ≥{meta.min_cpa_m}m</div>
+                  </div>
+                  <div className="bg-[#0B111D] rounded p-1.5 border border-slate-800">
+                    <div className="text-[10px] text-slate-500">最大偏航距</div>
+                    <div className={`text-sm font-bold ${meta.live.max_xte_m > meta.max_xte_m ? 'text-rose-400' : 'text-cyan-200'}`}>{meta.live.max_xte_m.toFixed(1)}m</div>
+                    <div className="text-[9px] text-slate-500">上限 {meta.max_xte_m}m</div>
+                  </div>
+                  <div className="bg-[#0B111D] rounded p-1.5 border border-slate-800">
+                    <div className="text-[10px] text-slate-500">碰撞/越界</div>
+                    <div className={`text-sm font-bold ${meta.live.collisions + meta.live.fence_breaches > 0 ? 'text-rose-400' : 'text-emerald-300'}`}>
+                      {meta.live.collisions}/{meta.live.fence_breaches}
+                    </div>
+                    <div className="text-[9px] text-slate-500">禁航/碰撞样本</div>
+                  </div>
+                </div>
+                <div className="space-y-1.5 pt-1">
+                  <Bar label="航速 SOG vs 指令" value={snapshot!.ownship.sog_ms} min={0} max={6} unit=" m/s" />
+                  <div className="text-[10px] font-mono text-slate-400 flex justify-between">
+                    <span>指令航速: {rust.desired_speed_ms.toFixed(2)} m/s</span>
+                    <span>预测最小净距: {rust.plan_min_d.toFixed(0)} m</span>
+                  </div>
+                  <Bar label="实际舵角 (±35°)" value={snapshot!.ownship.rudder_actual_rad * 180 / Math.PI} min={-35} max={35} color="bg-amber-400" unit="°" />
+                  <div className="text-[10px] font-mono text-slate-400 flex justify-between">
+                    <span>指令舵角: {rust.rudder_deg.toFixed(1)}°</span>
+                    <span>推力: {rust.thrust_pct.toFixed(0)}% (实际 {snapshot!.ownship.thrust_actual.toFixed(2)})</span>
+                  </div>
+                  <div className="text-[10px] font-mono text-slate-400 flex justify-between pt-1">
+                    <span>航点进度: WP {meta && snapshot ? (rust.wp_index + 1) : '-'} / {snapshot!.waypoints.length}</span>
+                    <span>时间: {snapshot!.sim_time_s.toFixed(1)} / {meta.duration_s}s</span>
+                  </div>
+                </div>
+              </section>
+
+              <section className="rounded border border-[#1E293B] bg-[#0E1522] p-3 space-y-2">
+                <div className="text-xs font-semibold text-slate-200">IvP / 效用分解与规划器证据</div>
+                <div className="space-y-1">
+                  <Bar label="航点跟踪 waypoint" value={rust.objectives.waypoint} min={-0.4} max={0.4} />
+                  <Bar label="速度跟踪 speed" value={rust.objectives.speed} min={-0.2} max={0.2} />
+                  <Bar label="避碰安全 cpa_safety" value={rust.objectives.cpa} min={-0.5} max={0.5} color="bg-emerald-400" />
+                  <Bar label="COLREGs 合规" value={rust.objectives.colregs} min={-0.5} max={0.5} color="bg-amber-400" />
+                </div>
+                <div className="text-[10px] leading-relaxed font-mono text-slate-400 bg-[#080C14] p-2 rounded border border-slate-800/80 max-h-28 overflow-y-auto break-all">
+                  {rust.explanation}
+                </div>
+              </section>
+
+              {results.length > 0 && (
+                <section className="rounded border border-[#1E293B] bg-[#0E1522] p-3 space-y-1.5">
+                  <div className="text-xs font-semibold text-slate-200">近期 AI 新场景直播结果（最新在前）</div>
+                  {results.map((r, idx) => (
+                    <div key={`${r.scenario_id}-${idx}`} className="flex items-center justify-between text-[11px] font-mono bg-[#0B111D] px-2 py-1 rounded border border-slate-800/80">
+                      <div className="truncate max-w-[165px]" title={r.scenario_name}>
+                        <div className="truncate text-slate-300">{r.scenario_id}</div>
+                        <div className="text-[9px] text-slate-500">{FAMILY_LABELS[r.family ?? ''] ?? r.family ?? ''}</div>
+                      </div>
+                      <span className="flex gap-1 text-[10px] font-mono">
+                        <span className={r.safety_pass ? 'text-emerald-400' : 'text-rose-400'}>{r.safety_pass ? '安全' : '风险'}</span>
+                        <span className={r.final_wp_reached ? 'text-cyan-300' : 'text-slate-500'}>{r.final_wp_reached ? '到港' : '未到港'}</span>
+                        <span className="text-slate-500">R={Math.round(r.min_range_m)}m</span>
+                      </span>
+                    </div>
+                  ))}
+                </section>
+              )}
+            </>
+          )}
+        </aside>
+      </div>
+    </div>
+  );
+}
+
+export default CloudSupervisorApp;

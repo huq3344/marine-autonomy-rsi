@@ -14,5 +14,14 @@ class_name = "RsiTrainer"
 tag = "v1"
 new_sqlite_classes = ["RsiTrainer"]
 
+
+[[durable_objects.bindings]]
+name = "LIVE3D"
+class_name = "Live3D"
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["Live3D"]
+
 [observability]
 enabled = true

@@ -1,30 +1,25 @@
 {
-  "updated_at": "2026-12-27T14:37:16.498Z",
-  "source": "cloudflare-durable-object-rsi",
-  "architecture": "USV Sim Lab native RK4 (50Hz) + SensorSuite (TS) × marine-autonomy WASM (NDJSON in-memory bridge, TCP-equivalent)",
-  "anti_cheat": "Decision layer consumes SensorObservation-derived fields only; truth used solely for metrics and NED/WGS84 conversion.",
-  "generation": 5,
-  "gen_completed": 4,
-  "total_episodes": 960,
-  "sim_hours": 34.92,
-  "mut_scale": 0.1537,
-  "hard_archive_size": 48,
-  "last_generation_promoted": true,
+  "updated_at": "2026-12-27T14:11:02Z",
+  "source": "initial-seed-from-local-7gen-rsi",
+  "architecture": "Cloudflare Workers WASM (marine-autonomy handle_message_state NDJSON in-memory bridge) + Durable Object RsiTrainer (Alarm slices) + USV Sim Lab RK4/SensorSuite",
+  "generation": 1,
+  "gen_completed": 0,
+  "last_local_champion_gen": 7,
   "gene": {
     "profile": "baseline",
-    "xte_lead_m": 102.676,
-    "xte_max_corr_deg": 22.456,
-    "rule_side_penalty": 26.954,
-    "heading_kp": 2.163,
-    "thrust_kp": 35.293,
-    "nogo_guard_m": 29.567,
-    "clearance_pref_m": 60.071,
-    "wp_capture_m": 25.539,
-    "wp_pass_margin_m": 16.625,
-    "loiter_enter_m": 50.859,
-    "loiter_min_spd_m": 13.814,
-    "loiter_gain": 0.09,
-    "final_direct_bearing_m": 69.789
+    "xte_lead_m": 83.18,
+    "xte_max_corr_deg": 26.007,
+    "rule_side_penalty": 23.884,
+    "heading_kp": 2.133,
+    "thrust_kp": 36.538,
+    "nogo_guard_m": 33.136,
+    "clearance_pref_m": 64.99,
+    "wp_capture_m": 28.075,
+    "wp_pass_margin_m": 13.228,
+    "loiter_enter_m": 60.718,
+    "loiter_min_spd_m": 17.89,
+    "loiter_gain": 0.124,
+    "final_direct_bearing_m": 78.368
   },
   "config": {
     "profile": "baseline",
@@ -35,100 +30,23 @@
     "max_rudder_rate_deg_s": 20,
     "max_thrust_pct": 100,
     "max_thrust_rate_pct_s": 80,
-    "heading_kp": 2.163,
-    "thrust_kp": 35.293,
+    "heading_kp": 2.133,
+    "thrust_kp": 36.538,
     "thrust_base_pct": 76,
     "dt_s": 0.1,
-    "nogo_guard_m": 29.567,
-    "clearance_pref_m": 60.071,
-    "wp_capture_m": 25.539,
-    "wp_pass_margin_m": 16.625,
-    "xte_lead_m": 102.676,
-    "xte_max_corr_deg": 22.456,
-    "rule_side_penalty": 26.954,
-    "loiter_enter_m": 50.859,
-    "loiter_min_spd_m": 13.814,
-    "loiter_gain": 0.09,
-    "final_direct_bearing_m": 69.789
+    "nogo_guard_m": 33.136,
+    "clearance_pref_m": 64.99,
+    "wp_capture_m": 28.075,
+    "wp_pass_margin_m": 13.228,
+    "xte_lead_m": 83.18,
+    "xte_max_corr_deg": 26.007,
+    "rule_side_penalty": 23.884,
+    "loiter_enter_m": 60.718,
+    "loiter_min_spd_m": 17.89,
+    "loiter_gain": 0.124,
+    "final_direct_bearing_m": 78.368
   },
-  "baseline_v6_gene": {
-    "profile": "baseline",
-    "xte_lead_m": 90,
-    "xte_max_corr_deg": 25,
-    "rule_side_penalty": 35,
-    "heading_kp": 1.75,
-    "thrust_kp": 35,
-    "nogo_guard_m": 25,
-    "clearance_pref_m": 62,
-    "wp_capture_m": 26,
-    "wp_pass_margin_m": 10,
-    "loiter_enter_m": 50,
-    "loiter_min_spd_m": 16,
-    "loiter_gain": 0.14,
-    "final_direct_bearing_m": 0
-  },
-  "validation_last_draw": [
-    {
-      "label": "champion",
-      "summary": {
-        "n": 30,
-        "safety_pass": 30,
-        "strict_all": 30,
-        "final_wp_reached": 29,
-        "strict_goal": 29,
-        "native_pass": 30,
-        "collisions_episodes": 0,
-        "fence_episodes": 0,
-        "mean_max_xte_m": 44.2,
-        "mean_min_range_m": 235.3,
-        "mean_reward": 160.57,
-        "valScore": 203.167,
-        "fail_codes": {
-          "goal": 1
-        }
-      }
-    },
-    {
-      "label": "challenger_1_cand2",
-      "summary": {
-        "n": 30,
-        "safety_pass": 29,
-        "strict_all": 29,
-        "final_wp_reached": 27,
-        "strict_goal": 26,
-        "native_pass": 30,
-        "collisions_episodes": 0,
-        "fence_episodes": 0,
-        "mean_max_xte_m": 45.1,
-        "mean_min_range_m": 236.2,
-        "mean_reward": 153.48,
-        "valScore": 193.167,
-        "fail_codes": {
-          "goal": 3,
-          "cpa": 1
-        }
-      }
-    },
-    {
-      "label": "challenger_2_cand3",
-      "summary": {
-        "n": 30,
-        "safety_pass": 30,
-        "strict_all": 30,
-        "final_wp_reached": 30,
-        "strict_goal": 30,
-        "native_pass": 30,
-        "collisions_episodes": 0,
-        "fence_episodes": 0,
-        "mean_max_xte_m": 42.8,
-        "mean_min_range_m": 232.3,
-        "mean_reward": 161.91,
-        "valScore": 205,
-        "fail_codes": {}
-      }
-    }
-  ],
-  "usv30_monitor_last": {
+  "usv30_seed_reference": {
     "n": 30,
     "safety_pass": 30,
     "strict_all": 30,
@@ -137,9 +55,8 @@
     "native_pass": 30,
     "collisions_episodes": 0,
     "fence_episodes": 0,
-    "mean_max_xte_m": 38.3,
-    "mean_min_range_m": 309.6,
-    "mean_reward": 153.4,
+    "mean_max_xte_m": 40,
+    "mean_reward": 153.74,
     "valScore": 194,
     "families": {
       "waypoint": {
@@ -149,7 +66,8 @@
         "goal": 3,
         "strict_goal": 3,
         "col": 0,
-        "fence": 0
+        "fence": 0,
+        "mean_reward": 149.85
       },
       "colregs": {
         "n": 10,
@@ -158,7 +76,8 @@
         "goal": 9,
         "strict_goal": 9,
         "col": 0,
-        "fence": 0
+        "fence": 0,
+        "mean_reward": 159.07
       },
       "navigation": {
         "n": 2,
@@ -167,7 +86,8 @@
         "goal": 2,
         "strict_goal": 2,
         "col": 0,
-        "fence": 0
+        "fence": 0,
+        "mean_reward": 159.05
       },
       "fault": {
         "n": 3,
@@ -176,7 +96,8 @@
         "goal": 1,
         "strict_goal": 1,
         "col": 0,
-        "fence": 0
+        "fence": 0,
+        "mean_reward": 135.21
       },
       "accident": {
         "n": 12,
@@ -185,12 +106,9 @@
         "goal": 9,
         "strict_goal": 9,
         "col": 0,
-        "fence": 0
+        "fence": 0,
+        "mean_reward": 154
       }
-    },
-    "fail_codes": {
-      "goal": 6
     }
-  },
-  "last_sync_reason": "auto-sync"
+  }
 }

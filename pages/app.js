@@ -417,12 +417,41 @@
           <div class="mono">${esc(s.id)}</div>
           <div class="meta">${esc(FAM_SHORT[s.family] || s.family)} · ${s.model} · 目标 ${s.targets_count} · 禁航 ${s.no_go_count} · 故障: ${(s.faults || []).map((f) => FAULT_CN[f] || f).join(',') || '无'}</div>
         </div>
-        <button class="btn btn-ghost btn-sm" data-try="${i}">试跑</button>
+        <div class="btn-row" style="margin-top:0">
+          <button class="btn btn-ghost btn-sm" data-try="${i}">试跑</button>
+          <button class="btn btn-live btn-sm" data-live="${i}">3D 直播</button>
+        </div>
       </div>`).join('');
     $('injectedList').querySelectorAll('button[data-try]').forEach((b) => {
       b.addEventListener('click', () => runPreview(injectedSpecs[Number(b.dataset.try)]));
     });
+    $('injectedList').querySelectorAll('button[data-live]').forEach((b) => {
+      b.addEventListener('click', () => pushToLive3D(injectedSpecs[Number(b.dataset.live)]));
+    });
   }
+
+  async function pushToLive3D(scenario) {
+    if (!scenario || !Array.isArray(scenario.waypoints)) { alert('该场景缺少航点信息，无法投屏'); return; }
+    try {
+      const { data } = await api('/api/live3d/load-spec', 'POST', { scenario });
+      if (!data.ok) throw new Error(data.error || 'load-spec failed');
+      window.open('./supervisor/', '_blank');
+    } catch (e) {
+      alert('推送到 3D 直播失败：' + e.message);
+    }
+  }
+
+  $('live3dBtn').addEventListener('click', async () => {
+    const btn = $('live3dBtn'); btn.disabled = true;
+    try {
+      const { data } = await api('/api/live3d/load-spec', 'POST', {
+        random: true, family: $('injFamily').value, fault: $('injFault').value, intensity: Number($('injIntensity').value),
+      });
+      if (!data.ok) throw new Error(data.error || 'load-spec failed');
+      window.open('./supervisor/', '_blank');
+    } catch (e) { alert('启动 3D 直播失败：' + e.message); }
+    finally { btn.disabled = false; }
+  });
 
   async function runPreview(scenario) {
     const btn = $('previewBtn'); btn.disabled = true; btn.textContent = '⚡ 云端 RK4 × Rust WASM 评测中…';

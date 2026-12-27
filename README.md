@@ -80,3 +80,19 @@ npx wrangler deploy
 npx wrangler pages project create marine-autonomy-rsi --production-branch=main || true
 npx wrangler pages deploy pages --project-name=marine-autonomy-rsi --branch=main
 ```
+
+## 云端 3D 实时监督台（团队直播大屏）
+
+- **线上团队分享地址（默认入口，无需本机 19080）**：`https://marine-autonomy-rsi.pages.dev/supervisor/`
+- AI 注入训练主界面：`https://marine-autonomy-rsi.pages.dev/`（顶部与注入面板均有 3D 入口；「3D 直播」按钮可把指定注入场景一键投屏到监督台）。
+- **架构**：
+  - 独立 Durable Object `Live3D`（单例 `global-live3d-supervisor`）在 Cloudflare 内运行 USV Sim Lab 原生 50 Hz RK4 物理 + SensorSuite + 11 类故障注入，通过同一预编译 `src/bridge.wasm` 驱动 Rust `marine-autonomy`。
+  - **默认 `mode = 'ai_random'` 且 `autoCycle = true`**：每局按 `RsiTrainer` 的九族课程权重随机挑选场景族，执行 `generateScenario` + 对抗变异 + 可选定时故障，生成全新 `ai3d-<family>-<seed>` 场景无限连播（不循环固定 30 场景；`USV-30 对照` 仅作手动切换选项）。
+  - **每局自动拉取最新冠军参数**：开局前通过 DO stub 读取 `RsiTrainer` `/status` 的最新 `champion` 与 `fam_weights`，将 13 个基因展开为完整 `LabConfig` 下发给 Rust `reset.config`；界面实时展示 13 项生效参数与训练代数，并提供「立即应用最新冠军重跑本局」。
+  - **多人同步与 WebSocket 同源网关**：所有观众 WebSocket 连到同源 `wss://marine-autonomy-rsi.pages.dev/ws3d`，由 `functions/ws3d.js` 转发到 Worker `/ws3d` 再路由至 `Live3D`（团队浏览器无需直连 `workers.dev`）。无观众连接时定时器自动停止，DO 休眠节省资源。
+  - **前端复用**：`src3d/` 通过 Vite alias `@usv` 只读引用 USV Sim Lab 的 `Twin3DView`（Three.js 3D 海浪/船模/相机）与 `NauticalChartCanvas`（ECDIS 海图）构建到 `pages/supervisor/`，USV 原目录文件零修改。
+- **本地构建与验证**：
+  ```bash
+  node scripts/build_supervisor.mjs          # 构建 3D 监督台到 dist-supervisor/ 并拷贝至 pages/supervisor/
+  node scripts/verify_live_supervisor.mjs    # Playwright 验证线上 WS、3D 渲染、随机切局与冠军基因一致性
+  ```
