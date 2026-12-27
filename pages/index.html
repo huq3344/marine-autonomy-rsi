@@ -110,12 +110,12 @@
         <div id="injectedList" class="inj-list"></div>
 
         <div class="sub-head">
-          <h3>批次与迭代参数</h3>
+          <h3>批次与迭代参数 <span class="badge" style="font-size:11px">协议 v2 · 固定盲测+统计显著晋升+USV-30硬门槛</span></h3>
         </div>
         <div class="form-grid compact">
-          <label>种群规模 pop <input id="cfgPop" type="number" min="2" max="8" value="4" /></label>
-          <label>锦标赛局数 trainN <input id="cfgTrainN" type="number" min="12" max="80" value="30" /></label>
-          <label>验证局数 valN <input id="cfgValN" type="number" min="12" max="80" value="30" /></label>
+          <label>种群规模 pop <input id="cfgPop" type="number" min="4" max="16" value="8" /></label>
+          <label>训练粗筛局数 trainN <input id="cfgTrainN" type="number" min="8" max="80" value="24" /></label>
+          <label>固定密封盲测局数（200–300） <input id="cfgValN" type="number" min="200" max="300" value="200" /></label>
           <label>单分片最大局数 <input id="cfgSlice" type="number" min="1" max="20" value="6" /></label>
         </div>
         <div class="btn-row">
@@ -175,7 +175,7 @@
     <div class="grid-bottom">
       <section class="card panel">
         <div class="panel-head">
-          <h2>冠军基因参数（13 个有效 LabConfig 参数）</h2>
+          <h2>冠军基因参数（16 个有效 LabConfig 参数 · 含安全保护半径/CPA窗/基础推力）</h2>
           <span class="badge">完整配置同步至 rsi/champion_config.json</span>
         </div>
         <div class="table-wrap">

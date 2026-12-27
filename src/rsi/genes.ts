@@ -42,12 +42,17 @@ export const GENE_BOUNDS: Record<string, [number, number]> = {
   loiter_min_spd_m: [8, 24],
   loiter_gain: [0.09, 0.32],
   final_direct_bearing_m: [0, 160],
+  // v2 newly unlocked safety/cost parameters (bounded to safe physical ranges)
+  safe_radius_m: [90, 220],
+  cpa_horizon_s: [40, 120],
+  thrust_base_pct: [55, 96],
 };
 
 export const GENE_KEYS = Object.keys(GENE_BOUNDS);
 
 export function fullLabConfig(gene?: Partial<Gene>): Record<string, number | string> {
-  const cfg: Record<string, number | string> = { ...DEFAULT_LAB_CONFIG, ...(gene ?? {}) };
+  const norm = normalizeGene(gene);
+  const cfg: Record<string, number | string> = { ...DEFAULT_LAB_CONFIG, ...norm };
   cfg.max_rudder_deg = 35.0;
   cfg.max_rudder_rate_deg_s = 20.0;
   cfg.max_thrust_pct = 100.0;
@@ -71,14 +76,21 @@ export function geneDist(a: Gene, b: Gene): number {
   return Math.sqrt(s / GENE_KEYS.length);
 }
 
+export function normalizeGene(g?: Partial<Gene> | null): Gene {
+  const out: Gene = { profile: 'baseline' };
+  for (const k of GENE_KEYS) {
+    const raw = g && Number.isFinite(Number(g[k])) ? Number(g[k]) : Number(DEFAULT_LAB_CONFIG[k]);
+    out[k] = clampGene(k, raw);
+  }
+  return out;
+}
+
 export function baseGene(): Gene {
-  const g: Gene = { profile: 'baseline' };
-  for (const k of GENE_KEYS) g[k] = DEFAULT_LAB_CONFIG[k];
-  return g;
+  return normalizeGene();
 }
 
 export function mutateGene(parent: Gene, rng: RNG, scale: number): Gene {
-  const child: Gene = { ...parent, profile: 'baseline' };
+  const child: Gene = normalizeGene(parent);
   for (const k of GENE_KEYS) {
     if (!rng.chance(0.68)) continue;
     const [lo, hi] = GENE_BOUNDS[k];
@@ -94,17 +106,19 @@ export function mutateGene(parent: Gene, rng: RNG, scale: number): Gene {
 
 export function crossoverGene(a: Gene, b: Gene, rng: RNG, scale: number): Gene {
   const c: Gene = { profile: 'baseline' };
+  const na = normalizeGene(a), nb = normalizeGene(b);
   for (const k of GENE_KEYS) {
-    c[k] = clampGene(k, Number(rng.chance(0.5) ? a[k] : b[k]) + rng.gauss(0.35) * scale * (GENE_BOUNDS[k][1] - GENE_BOUNDS[k][0]));
+    c[k] = clampGene(k, Number(rng.chance(0.5) ? na[k] : nb[k]) + rng.gauss(0.35) * scale * (GENE_BOUNDS[k][1] - GENE_BOUNDS[k][0]));
   }
   return c;
 }
 
 export function deGene(champ: Gene, e1: Gene, e2: Gene, rng: RNG): Gene {
   const f = rng.range(0.45, 0.85);
-  const c: Gene = { profile: 'baseline' };
+  const c: Gene = normalizeGene(champ);
+  const ne1 = normalizeGene(e1), ne2 = normalizeGene(e2);
   for (const k of GENE_KEYS) {
-    c[k] = clampGene(k, Number(champ[k]) + f * (Number(e1[k]) - Number(e2[k])));
+    c[k] = clampGene(k, Number(c[k]) + f * (Number(ne1[k]) - Number(ne2[k])));
   }
   return c;
 }

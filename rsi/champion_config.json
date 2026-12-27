@@ -1,30 +1,25 @@
 {
-  "updated_at": "2026-12-27T15:11:32.275Z",
-  "source": "cloudflare-durable-object-rsi",
-  "architecture": "USV Sim Lab native RK4 (50Hz) + SensorSuite (TS) × marine-autonomy WASM (NDJSON in-memory bridge, TCP-equivalent)",
-  "anti_cheat": "Decision layer consumes SensorObservation-derived fields only; truth used solely for metrics and NED/WGS84 conversion.",
-  "generation": 13,
-  "gen_completed": 12,
-  "total_episodes": 2880,
-  "sim_hours": 105.67,
-  "mut_scale": 0.1853,
-  "hard_archive_size": 138,
-  "last_generation_promoted": true,
+  "updated_at": "2026-12-27T14:11:02Z",
+  "source": "initial-seed-from-local-7gen-rsi",
+  "architecture": "Cloudflare Workers WASM (marine-autonomy handle_message_state NDJSON in-memory bridge) + Durable Object RsiTrainer (Alarm slices) + USV Sim Lab RK4/SensorSuite",
+  "generation": 1,
+  "gen_completed": 0,
+  "last_local_champion_gen": 7,
   "gene": {
     "profile": "baseline",
-    "xte_lead_m": 86.354,
-    "xte_max_corr_deg": 33.893,
-    "rule_side_penalty": 15,
-    "heading_kp": 2.455,
-    "thrust_kp": 35.24,
-    "nogo_guard_m": 23.326,
-    "clearance_pref_m": 80.404,
-    "wp_capture_m": 34.975,
-    "wp_pass_margin_m": 14.165,
-    "loiter_enter_m": 56.173,
-    "loiter_min_spd_m": 12.351,
-    "loiter_gain": 0.137,
-    "final_direct_bearing_m": 66.352
+    "xte_lead_m": 83.18,
+    "xte_max_corr_deg": 26.007,
+    "rule_side_penalty": 23.884,
+    "heading_kp": 2.133,
+    "thrust_kp": 36.538,
+    "nogo_guard_m": 33.136,
+    "clearance_pref_m": 64.99,
+    "wp_capture_m": 28.075,
+    "wp_pass_margin_m": 13.228,
+    "loiter_enter_m": 60.718,
+    "loiter_min_spd_m": 17.89,
+    "loiter_gain": 0.124,
+    "final_direct_bearing_m": 78.368
   },
   "config": {
     "profile": "baseline",
@@ -35,117 +30,34 @@
     "max_rudder_rate_deg_s": 20,
     "max_thrust_pct": 100,
     "max_thrust_rate_pct_s": 80,
-    "heading_kp": 2.455,
-    "thrust_kp": 35.24,
+    "heading_kp": 2.133,
+    "thrust_kp": 36.538,
     "thrust_base_pct": 76,
     "dt_s": 0.1,
-    "nogo_guard_m": 23.326,
-    "clearance_pref_m": 80.404,
-    "wp_capture_m": 34.975,
-    "wp_pass_margin_m": 14.165,
-    "xte_lead_m": 86.354,
-    "xte_max_corr_deg": 33.893,
-    "rule_side_penalty": 15,
-    "loiter_enter_m": 56.173,
-    "loiter_min_spd_m": 12.351,
-    "loiter_gain": 0.137,
-    "final_direct_bearing_m": 66.352
+    "nogo_guard_m": 33.136,
+    "clearance_pref_m": 64.99,
+    "wp_capture_m": 28.075,
+    "wp_pass_margin_m": 13.228,
+    "xte_lead_m": 83.18,
+    "xte_max_corr_deg": 26.007,
+    "rule_side_penalty": 23.884,
+    "loiter_enter_m": 60.718,
+    "loiter_min_spd_m": 17.89,
+    "loiter_gain": 0.124,
+    "final_direct_bearing_m": 78.368
   },
-  "baseline_v6_gene": {
-    "profile": "baseline",
-    "xte_lead_m": 90,
-    "xte_max_corr_deg": 25,
-    "rule_side_penalty": 35,
-    "heading_kp": 1.75,
-    "thrust_kp": 35,
-    "nogo_guard_m": 25,
-    "clearance_pref_m": 62,
-    "wp_capture_m": 26,
-    "wp_pass_margin_m": 10,
-    "loiter_enter_m": 50,
-    "loiter_min_spd_m": 16,
-    "loiter_gain": 0.14,
-    "final_direct_bearing_m": 0
-  },
-  "validation_last_draw": [
-    {
-      "label": "champion",
-      "summary": {
-        "n": 30,
-        "safety_pass": 28,
-        "strict_all": 28,
-        "final_wp_reached": 26,
-        "strict_goal": 26,
-        "native_pass": 28,
-        "collisions_episodes": 2,
-        "fence_episodes": 0,
-        "mean_max_xte_m": 41.2,
-        "mean_min_range_m": 256.4,
-        "mean_reward": 121.81,
-        "valScore": 187.667,
-        "fail_codes": {
-          "collision": 2,
-          "cpa": 2,
-          "goal": 4
-        }
-      }
-    },
-    {
-      "label": "challenger_1_cand1",
-      "summary": {
-        "n": 30,
-        "safety_pass": 28,
-        "strict_all": 28,
-        "final_wp_reached": 27,
-        "strict_goal": 27,
-        "native_pass": 30,
-        "collisions_episodes": 0,
-        "fence_episodes": 0,
-        "mean_max_xte_m": 44,
-        "mean_min_range_m": 256.1,
-        "mean_reward": 146.69,
-        "valScore": 189.5,
-        "fail_codes": {
-          "cpa": 2,
-          "goal": 3
-        }
-      }
-    },
-    {
-      "label": "challenger_2_cand3",
-      "summary": {
-        "n": 30,
-        "safety_pass": 30,
-        "strict_all": 29,
-        "final_wp_reached": 28,
-        "strict_goal": 27,
-        "native_pass": 29,
-        "collisions_episodes": 0,
-        "fence_episodes": 0,
-        "mean_max_xte_m": 51.8,
-        "mean_min_range_m": 273.3,
-        "mean_reward": 157.59,
-        "valScore": 198.333,
-        "fail_codes": {
-          "goal": 2,
-          "xte": 1
-        }
-      }
-    }
-  ],
-  "usv30_monitor_last": {
+  "usv30_seed_reference": {
     "n": 30,
     "safety_pass": 30,
     "strict_all": 30,
-    "final_wp_reached": 17,
-    "strict_goal": 17,
+    "final_wp_reached": 24,
+    "strict_goal": 24,
     "native_pass": 30,
     "collisions_episodes": 0,
     "fence_episodes": 0,
-    "mean_max_xte_m": 46.6,
-    "mean_min_range_m": 318.7,
-    "mean_reward": 144.28,
-    "valScore": 181.167,
+    "mean_max_xte_m": 40,
+    "mean_reward": 153.74,
+    "valScore": 194,
     "families": {
       "waypoint": {
         "n": 3,
@@ -154,16 +66,18 @@
         "goal": 3,
         "strict_goal": 3,
         "col": 0,
-        "fence": 0
+        "fence": 0,
+        "mean_reward": 149.85
       },
       "colregs": {
         "n": 10,
         "safety": 10,
         "strict": 10,
-        "goal": 5,
-        "strict_goal": 5,
+        "goal": 9,
+        "strict_goal": 9,
         "col": 0,
-        "fence": 0
+        "fence": 0,
+        "mean_reward": 159.07
       },
       "navigation": {
         "n": 2,
@@ -172,7 +86,8 @@
         "goal": 2,
         "strict_goal": 2,
         "col": 0,
-        "fence": 0
+        "fence": 0,
+        "mean_reward": 159.05
       },
       "fault": {
         "n": 3,
@@ -181,21 +96,19 @@
         "goal": 1,
         "strict_goal": 1,
         "col": 0,
-        "fence": 0
+        "fence": 0,
+        "mean_reward": 135.21
       },
       "accident": {
         "n": 12,
         "safety": 12,
         "strict": 12,
-        "goal": 6,
-        "strict_goal": 6,
+        "goal": 9,
+        "strict_goal": 9,
         "col": 0,
-        "fence": 0
+        "fence": 0,
+        "mean_reward": 154
       }
-    },
-    "fail_codes": {
-      "goal": 13
     }
-  },
-  "last_sync_reason": "auto-sync"
+  }
 }

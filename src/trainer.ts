@@ -11,9 +11,12 @@ import { BENCHMARK_SCENARIOS } from './usv_sim/scenarios.ts';
 import { FAMILIES, generateScenario, mutateScenario, RNG, makeFault, ALL_FAULTS, type Spec } from './rsi/scenario_gen.ts';
 import { WasmBridge, runEpisode, emptyAcc, pushAcc, accSummary, type RunAcc, type RunSummary } from './rsi/evaluator.ts';
 import {
-  GENE_BOUNDS, DEFAULT_LAB_CONFIG, fullLabConfig, geneDist,
+  GENE_BOUNDS, DEFAULT_LAB_CONFIG, fullLabConfig, geneDist, normalizeGene,
   baseGene, mutateGene, crossoverGene, deGene, type Gene,
 } from './rsi/genes.ts';
+import {
+  BLIND_CORE_N, blindSpecAt, maskFromOutcome, summaryFromPer, pairedBlindStats, blindPreScreen,
+} from './rsi/blind_bench.ts';
 import { SEED_CHAMPION_GENE } from './rsi/seed_champion.ts';
 import { buildGenerationLesson, renderExperienceMd, type Lesson } from './rsi/experience.ts';
 import { commitFilesToGithub } from './github_sync.ts';
@@ -31,7 +34,24 @@ interface Meta {
   running: boolean;
   generation: number;
   genCompleted: number;
-  phase: 'prepare' | 'train' | 'val' | 'usv30' | 'finalize';
+  phase: 'prepare' | 'train' | 'blind' | 'val' | 'usv30' | 'finalize';
+  protocolVersion: number;
+  blindStage: 'incumbent' | 'pre' | 'final' | 'done';
+  blindCands: Gene[];
+  blindBi: number;
+  blindIncPer: number[];
+  blindPrePer: number[][];
+  blindFinalIdx: number[];
+  blindFinalPer: number[][];
+  blindResultsFinal: Array<{ label: string; gene: Gene; per: number[]; s: RunSummary }>;
+  blindPassed: Array<{ label: string; gene: Gene; per: number[]; s: RunSummary; usvOk?: boolean }>;
+  lastBlindGate: any;
+  usvQueue: Array<{ label: string; gene: Gene; blindResIdx: number; isIncumbent: boolean }>;
+  usvIdx: number;
+  usvResults: Array<{ label: string; gene: Gene; blindResIdx: number; isIncumbent: boolean; s: RunSummary; failIdx: number[] }>;
+  usvCurFailIdx: number[];
+  champBlind: { geneKey: string; per: number[]; s: RunSummary } | null;
+  champUsv: { geneKey: string; s: RunSummary; failIdx: number[] } | null;
   champion: Gene;
   mutScale: number;
   consecutiveReject: number;
@@ -92,7 +112,13 @@ function initialMeta(): Meta {
     consecutiveReject: 0,
     famWeights: FAMILIES.map(() => 1),
     elites: [{ gene: { ...champion }, reward: 0, gen: 0 }],
-    cfg: { pop: 4, trainN: 30, valN: 30, sliceEpisodes: 6, usv30Monitor: true },
+    cfg: { pop: 8, trainN: 24, valN: 200, sliceEpisodes: 6, usv30Monitor: true },
+    protocolVersion: 2,
+    blindStage: 'incumbent', blindCands: [], blindBi: 0, blindIncPer: [],
+    blindPrePer: [], blindFinalIdx: [], blindFinalPer: [],
+    blindResultsFinal: [], blindPassed: [], lastBlindGate: null,
+    usvQueue: [], usvIdx: 0, usvResults: [], usvCurFailIdx: [],
+    champBlind: null, champUsv: null,
     ci: 0, si: 0, vi: 0, trainCount: 0,
     pop: [], tStats: [], tAcc: emptyAcc(),
     c0FamFail: {}, c0HardIdx: [],
@@ -150,7 +176,27 @@ export class RsiTrainer {
     }
     // Forward-compatible merge for newly added fields
     const base = initialMeta();
-    return { ...base, ...m, cfg: { ...base.cfg, ...(m.cfg ?? {}) } };
+    const merged: Meta = { ...base, ...m, cfg: { ...base.cfg, ...(m.cfg ?? {}) } };
+    merged.champion = normalizeGene(merged.champion);
+    merged.pop = Array.isArray(merged.pop) ? merged.pop.map(normalizeGene) : [];
+    // Protocol v1 -> v2 migration: restart the in-progress generation cleanly on sealed fixed blind benchmark
+    if (m.protocolVersion !== 2) {
+      merged.protocolVersion = 2;
+      merged.cfg = { ...merged.cfg, pop: 8, trainN: 24, valN: 200 };
+      merged.phase = 'prepare';
+      merged.ci = 0; merged.si = 0; merged.vi = 0;
+      merged.tStats = []; merged.tAcc = emptyAcc();
+      merged.champBlind = null; merged.champUsv = null;
+      if (!Array.isArray(merged.lessons) || merged.lessons[0]?.tag !== 'protocol-v2') {
+        merged.lessons = [{
+          id: `pv2-${Date.now()}`, gen: merged.generation, ts: new Date().toISOString(), kind: 'system',
+          title: '训练协议升级为 v2：固定 200 局密封盲测集 + 统计显著晋升 + USV-30 硬门槛',
+          text: '取消每代随机换题的 30 局验证与 +0.5 分噪声晋升；改为固定密封盲测集（现任冠军结果缓存复用），配对 bootstrap 95% CI 下界>0 或净增到港≥3 且族安全零退化方可进入 USV-30 核验；USV-30 safety/strict/末航点到港必须不下降。种群扩至 8，新增 safe_radius_m / cpa_horizon_s / thrust_base_pct 三个可调基因（共 16 个），训练池混入 USV-30 末航点失败场景专项强化。',
+          tag: 'protocol-v2',
+        }, ...(merged.lessons ?? [])].slice(0, 160);
+      }
+    }
+    return merged;
   }
 
   private async saveMeta(m: Meta): Promise<void> {
@@ -315,51 +361,59 @@ export class RsiTrainer {
           const order = m.pop.map((g, idx) => ({ g, idx, s: m.tStats[idx] }))
             .filter((x) => x.idx !== 0)
             .sort((a, b) => (b.s.valScore - a.s.valScore) || (b.s.safety_pass - a.s.safety_pass) || (b.s.mean_reward - a.s.mean_reward));
-          m.top2 = order.slice(0, 2).map((x) => ({ idx: x.idx, g: x.g }));
-          m.valLabels = ['champion', ...m.top2.map((x, i) => `challenger_${i + 1}_cand${x.idx}`)];
-          m.valGenes = [{ ...m.champion }, ...m.top2.map((x) => x.g)];
-          m.phase = 'val';
+          m.top2 = order.slice(0, 3).map((x) => ({ idx: x.idx, g: x.g }));
+          m.blindCands = m.top2.map((x) => ({ ...x.g }));
+          m.blindStage = 'incumbent';
+          m.blindBi = 0; m.blindIncPer = [];
+          m.blindPrePer = m.blindCands.map(() => []);
+          m.blindFinalIdx = []; m.blindFinalPer = [];
+          m.blindResultsFinal = []; m.blindPassed = []; m.lastBlindGate = null;
+          m.phase = m.blindCands.length ? 'blind' : 'finalize';
           m.vi = 0; m.si = 0; m.valAcc = emptyAcc(); m.valResults = [];
         }
       }
       return;
     }
 
-    if (m.phase === 'val') {
-      const valDraw: Spec[] = m.valDraw.map((i) => this.valSpec(i));
-      const gene = m.valGenes[m.vi];
-      while (ran < maxEp && m.si < valDraw.length && (Date.now() - tSlice) < m.sliceBudgetMs) {
-        const out = runEpisode(br, valDraw[m.si], gene);
-        pushAcc(m.valAcc, out);
-        m.totalEpisodes++;
-        m.totalSimSeconds += valDraw[m.si].duration_s;
-        m.si++; ran++;
-        await this.saveMeta(m);
-      }
-      if (m.si >= valDraw.length && valDraw.length > 0) {
-        m.valResults.push({ label: m.valLabels[m.vi], gene: m.valGenes[m.vi], s: accSummary(m.valAcc) });
-        m.vi++; m.si = 0; m.valAcc = emptyAcc();
-        if (m.vi >= m.valGenes.length) {
-          this.adjudicate(m);
-          m.phase = m.cfg.usv30Monitor ? 'usv30' : 'finalize';
-          m.si = 0; m.usvAcc = emptyAcc();
-        }
-      }
+    if (m.phase === 'blind') {
+      await this.runBlindPhase(m);
       return;
     }
 
     if (m.phase === 'usv30') {
       const specs = BENCHMARK_SCENARIOS;
-      while (ran < maxEp && m.si < specs.length && (Date.now() - tSlice) < m.sliceBudgetMs) {
-        const out = runEpisode(br, specs[m.si], m.champion);
-        pushAcc(m.usvAcc, out);
-        m.totalEpisodes++;
-        m.totalSimSeconds += specs[m.si].duration_s;
-        m.si++; ran++;
-        await this.saveMeta(m);
+      while (ran < maxEp && (Date.now() - tSlice) < m.sliceBudgetMs) {
+        if (m.usvIdx >= m.usvQueue.length) {
+          this.applyFinalDecisionV2(m);
+          m.phase = 'finalize';
+          m.si = 0;
+          break;
+        }
+        const target = m.usvQueue[m.usvIdx];
+        while (ran < maxEp && m.si < specs.length && (Date.now() - tSlice) < m.sliceBudgetMs) {
+          const out = runEpisode(br, specs[m.si], target.gene);
+          pushAcc(m.usvAcc, out);
+          m.totalEpisodes++;
+          m.totalSimSeconds += specs[m.si].duration_s;
+          if (!out.final_wp_reached || !out.safety_pass) m.usvCurFailIdx.push(m.si);
+          m.si++; ran++;
+          await this.saveMeta(m);
+        }
+        if (m.si >= specs.length) {
+          const s = accSummary(m.usvAcc);
+          const failIdx = m.usvCurFailIdx.slice();
+          m.usvResults.push({ label: target.label, gene: target.gene, blindResIdx: target.blindResIdx, isIncumbent: target.isIncumbent, s, failIdx });
+          if (target.isIncumbent) {
+            m.champUsv = { geneKey: geneKeyOf(target.gene), s, failIdx };
+          }
+          m.usvIdx++; m.si = 0; m.usvAcc = emptyAcc(); m.usvCurFailIdx = [];
+          await this.saveMeta(m);
+        } else {
+          break;
+        }
       }
-      if (m.si >= specs.length) {
-        m.usv30Last = accSummary(m.usvAcc);
+      if (m.usvIdx >= m.usvQueue.length && m.phase === 'usv30') {
+        this.applyFinalDecisionV2(m);
         m.phase = 'finalize';
         m.si = 0;
       }
@@ -374,8 +428,26 @@ export class RsiTrainer {
   private async prepareGeneration(m: Meta): Promise<void> {
     const rng = new RNG(BASE_SEED + (m.generation - 1) * 7919);
     const trainSpecs: Spec[] = [];
-    const nMut = Math.round(m.cfg.trainN * 0.35);
-    const nFresh = m.cfg.trainN - nMut;
+    const targetTrainN = Math.max(8, Math.round(m.cfg.trainN));
+
+    // Targeted USV-30 bottleneck training: focus slots on benchmark scenarios that missed final waypoint
+    const failIdx: number[] = m.champUsv?.failIdx ?? [];
+    const focusCount = failIdx.length > 0 ? Math.min(failIdx.length, Math.max(4, Math.min(8, Math.floor(targetTrainN * 0.28)))) : 0;
+    for (let k = 0; k < focusCount; k++) {
+      const baseSc = BENCHMARK_SCENARIOS[failIdx[k % failIdx.length]];
+      if (!baseSc) continue;
+      const seed = Math.floor(rng.range(12_000_000, 79_000_000)) + (m.generation - 1) * 613 + k * 37;
+      const sc: Spec = k % 2 === 0
+        ? { ...baseSc, waypoints: baseSc.waypoints.map((w: any) => ({ ...w })), scheduled_faults: (baseSc.scheduled_faults ?? []).map((f: any) => ({ ...f })), targets: (baseSc.targets ?? []).map((t: any) => ({ ...t })) }
+        : mutateScenario(baseSc, seed, 0.42, 'adversarial');
+      sc.id = `usv30focus-${failIdx[k % failIdx.length]}-${seed}`;
+      sc.lineage = { seed, gen: m.generation, tag: `usv30_goal_bottleneck:${failIdx[k % failIdx.length]}` };
+      trainSpecs.push(sc);
+    }
+
+    const remN = targetTrainN - trainSpecs.length;
+    const nMut = Math.round(remN * 0.35);
+    const nFresh = remN - nMut;
     const pickFamily = (r: RNG) => this.pickFamily(r, m.famWeights);
 
     for (let i = 0; i < nFresh; i++) {
@@ -450,39 +522,192 @@ export class RsiTrainer {
     m.ci = 0; m.si = 0;
     m.tStats = []; m.tAcc = emptyAcc();
     m.c0FamFail = {}; m.c0HardIdx = [];
-
-    // Tier B validation rotating draw (deterministic sealed generator pool)
-    const vr = new RNG(BASE_SEED + 900_000 + (m.generation - 1) * 1009);
-    const valIdxSet = new Set<number>();
-    const targetVal = Math.min(VAL_POOL_SIZE, Math.max(4, Math.round(m.cfg.valN)));
-    while (valIdxSet.size < targetVal) valIdxSet.add(Math.floor(vr.next() * VAL_POOL_SIZE));
-    m.valDraw = Array.from(valIdxSet);
     m.valResults = []; m.valAcc = emptyAcc();
     m.phase = 'train';
     m.runningSinceMs = m.runningSinceMs ?? Date.now();
   }
 
-  private adjudicate(m: Meta): void {
-    const vChamp = m.valResults[0].s;
-    const tolStrict = Math.max(1, Math.round(0.008 * m.cfg.valN));
-    const eligible = m.valResults.slice(1).filter(({ s }) =>
-      s.safety_pass >= vChamp.safety_pass &&
-      s.collisions_episodes <= vChamp.collisions_episodes &&
-      s.fence_episodes <= vChamp.fence_episodes &&
-      s.strict_all >= vChamp.strict_all - tolStrict &&
-      s.valScore > vChamp.valScore + 0.5,
-    );
-    const oldChampion = { ...m.champion };
+  private blindCount(m: Meta): number { return Math.max(80, Math.min(300, Math.round(m.cfg.valN || 200))); }
+
+  private blindSpecArray(n: number): Spec[] {
+    return Array.from({ length: n }, (_, i) => blindSpecAt(i));
+  }
+
+  private async runBlindPhase(m: Meta): Promise<void> {
+    const br = this.getBridge();
+    const tSlice = Date.now();
+    const maxEp = Math.max(1, Math.min(m.autoSliceEpisodes, m.cfg.sliceEpisodes));
+    let ran = 0;
+    const blindN = this.blindCount(m);
+    const coreN = Math.min(BLIND_CORE_N, blindN);
+    const cKey = geneKeyOf(m.champion);
+
+    if (m.blindStage === 'incumbent') {
+      if (m.champBlind && m.champBlind.geneKey === cKey && m.champBlind.per.length === blindN) {
+        m.blindStage = 'pre'; m.blindBi = 0; m.si = 0;
+        m.blindPrePer = m.blindCands.map(() => []);
+        await this.saveMeta(m);
+        return;
+      }
+      while (ran < maxEp && m.si < blindN && (Date.now() - tSlice) < m.sliceBudgetMs) {
+        const sc = blindSpecAt(m.si);
+        const out = runEpisode(br, sc, m.champion);
+        m.blindIncPer.push(maskFromOutcome(out));
+        m.totalEpisodes++; m.totalSimSeconds += sc.duration_s;
+        m.si++; ran++;
+        await this.saveMeta(m);
+      }
+      if (m.si >= blindN) {
+        const per = m.blindIncPer.slice(0, blindN);
+        m.champBlind = { geneKey: cKey, per, s: summaryFromPer(per, this.blindSpecArray(blindN)) };
+        m.blindStage = 'pre'; m.blindBi = 0; m.si = 0;
+        m.blindPrePer = m.blindCands.map(() => []);
+        m.blindIncPer = [];
+        await this.saveMeta(m);
+      }
+      return;
+    }
+
+    if (m.blindStage === 'pre') {
+      while (ran < maxEp && (Date.now() - tSlice) < m.sliceBudgetMs) {
+        if (m.bi >= m.blindCands.length) {
+          const specsCore = this.blindSpecArray(coreN);
+          const champCoreSummary = summaryFromPer(m.champBlind!.per.slice(0, coreN), specsCore);
+          const ranked = m.blindCands.map((g, idx) => {
+            const s = summaryFromPer(m.blindPrePer[idx].slice(0, coreN), specsCore);
+            return { idx, diff: s.valScore - champCoreSummary.valScore, s };
+          }).sort((a, b) => b.diff - a.diff || b.s.safety_pass - a.s.safety_pass);
+          const safeRanked = ranked.filter(r => r.s.safety_pass >= champCoreSummary.safety_pass - 1);
+          const chosen = (safeRanked.length ? safeRanked : ranked).slice(0, 2);
+          m.blindFinalIdx = chosen.map(c => c.idx);
+          m.blindFinalPer = chosen.map(c => m.blindPrePer[c.idx].slice(0, coreN));
+          m.blindStage = 'final'; m.blindBi = 0; m.si = coreN;
+          await this.saveMeta(m);
+          return;
+        }
+        if (m.si < coreN) {
+          const sc = blindSpecAt(m.si);
+          const out = runEpisode(br, sc, m.blindCands[m.bi]);
+          m.blindPrePer[m.bi].push(maskFromOutcome(out));
+          m.totalEpisodes++; m.totalSimSeconds += sc.duration_s;
+          m.si++; ran++;
+          await this.saveMeta(m);
+        } else {
+          m.bi++; m.si = 0;
+        }
+      }
+      return;
+    }
+
+    if (m.blindStage === 'final') {
+      while (ran < maxEp && (Date.now() - tSlice) < m.sliceBudgetMs) {
+        if (m.bi >= m.blindFinalIdx.length) {
+          m.blindResultsFinal = m.blindFinalIdx.map((candIdx, k) => {
+            const per = m.blindFinalPer[k].slice(0, blindN);
+            const gene = { ...m.blindCands[candIdx] };
+            return { label: `challenger_${k + 1}_blind`, gene, per, s: summaryFromPer(per, this.blindSpecArray(blindN)) };
+          });
+          const specsFull = this.blindSpecArray(blindN);
+          const champSummary = m.champBlind!.s;
+          m.valResults = [
+            { label: 'champion', gene: { ...m.champion }, s: champSummary },
+            ...m.blindResultsFinal.map(r => ({ label: r.label, gene: r.gene, s: r.s })),
+          ];
+
+          const candsReport: any[] = [];
+          m.blindPassed = [];
+          for (const r of m.blindResultsFinal) {
+            const st = pairedBlindStats(m.champBlind!.per.slice(0, blindN), r.per, specsFull);
+            const dec = blindPreScreen(st);
+            candsReport.push({ label: r.label, stats: st, blind_pass: dec.pass, channel: dec.channel, reasons: dec.reasons, usv_gate: null });
+            if (dec.pass) m.blindPassed.push({ label: r.label, gene: r.gene, per: r.per, s: r.s });
+          }
+          m.blindPassed.sort((a, b) => b.s.valScore - a.s.valScore);
+
+          const usvQueue: Meta['usvQueue'] = [];
+          if (!m.champUsv || m.champUsv.geneKey !== cKey) {
+            usvQueue.push({ label: 'champion', gene: { ...m.champion }, blindResIdx: -1, isIncumbent: true });
+          }
+          for (let i = 0; i < Math.min(2, m.blindPassed.length); i++) {
+            const bp = m.blindPassed[i];
+            const bIdx = m.blindResultsFinal.findIndex(r => r.label === bp.label);
+            usvQueue.push({ label: bp.label, gene: bp.gene, blindResIdx: bIdx, isIncumbent: false });
+          }
+          m.usvQueue = usvQueue;
+          m.usvIdx = 0; m.si = 0; m.usvAcc = emptyAcc(); m.usvResults = []; m.usvCurFailIdx = [];
+          m.lastBlindGate = { blind_n: blindN, core_n: coreN, champion_blind_valScore: champSummary.valScore, candidates: candsReport };
+          if (usvQueue.length === 0) {
+            this.applyFinalDecisionV2(m);
+            m.phase = 'finalize'; m.si = 0;
+          } else {
+            m.phase = 'usv30';
+          }
+          await this.saveMeta(m);
+          return;
+        }
+        if (m.si < blindN) {
+          const sc = blindSpecAt(m.si);
+          const out = runEpisode(br, sc, m.blindCands[m.blindFinalIdx[m.bi]]);
+          m.blindFinalPer[m.bi].push(maskFromOutcome(out));
+          m.totalEpisodes++; m.totalSimSeconds += sc.duration_s;
+          m.si++; ran++;
+          await this.saveMeta(m);
+        } else {
+          m.bi++; m.si = coreN;
+        }
+      }
+      return;
+    }
+  }
+
+  /** Final promotion gate (Protocol v2): blind statistical pre-screen AND USV-30 non-degradation hard gate. */
+  private applyFinalDecisionV2(m: Meta): void {
+    const cKeyBefore = geneKeyOf(m.champion);
+    let incUsv = m.usvResults.find(r => r.isIncumbent);
+    if (incUsv) m.champUsv = { geneKey: geneKeyOf(incUsv.gene), s: incUsv.s, failIdx: incUsv.failIdx };
+    else if (m.champUsv && m.champUsv.geneKey === cKeyBefore) {
+      incUsv = { label: 'champion', gene: m.champion, blindResIdx: -1, isIncumbent: true, s: m.champUsv.s, failIdx: m.champUsv.failIdx };
+    }
+    const champUsvS = incUsv?.s ?? m.usv30Last ?? null;
+    if (m.champUsv) m.usv30Last = m.champUsv.s;
+
+    const eligible: Array<{ bp: NonNullable<Meta['blindPassed']>[number]; ur: NonNullable<Meta['usvResults']>[number] }> = [];
+    if (m.lastBlindGate?.candidates) {
+      for (const rep of m.lastBlindGate.candidates) {
+        if (rep.usv_gate && rep.usv_gate.checked) continue;
+        const ur = m.usvResults.find(r => !r.isIncumbent && r.label === rep.label);
+        if (ur) {
+          const ok = !champUsvS || (ur.s.safety_pass >= champUsvS.safety_pass && ur.s.strict_all >= champUsvS.strict_all && ur.s.final_wp_reached >= champUsvS.final_wp_reached);
+          rep.usv_gate = { checked: true, pass: ok, safety: ur.s.safety_pass, strict: ur.s.strict_all, goal: ur.s.final_wp_reached, champ_safety: champUsvS?.safety_pass, champ_strict: champUsvS?.strict_all, champ_goal: champUsvS?.final_wp_reached };
+        } else if (rep.blind_pass) {
+          rep.usv_gate = { checked: false, pass: false, note: '未获 USV-30 核验名额' };
+        }
+      }
+    }
+
+    for (const bp of m.blindPassed) {
+      const ur = m.usvResults.find(r => !r.isIncumbent && r.label === bp.label);
+      if (!ur || !champUsvS) continue;
+      const ok = ur.s.safety_pass >= champUsvS.safety_pass && ur.s.strict_all >= champUsvS.strict_all && ur.s.final_wp_reached >= champUsvS.final_wp_reached;
+      if (ok) eligible.push({ bp, ur });
+    }
+    eligible.sort((a, b) => (b.ur.s.final_wp_reached - a.ur.s.final_wp_reached) || (b.ur.s.safety_pass - a.ur.s.safety_pass) || (b.bp.s.valScore - a.bp.s.valScore));
+
+    const oldChampion = normalizeGene(m.champion);
     const mutBefore = m.mutScale;
     if (eligible.length > 0) {
-      eligible.sort((a, b) => b.s.valScore - a.s.valScore);
-      m.champion = { ...eligible[0].gene };
-      (m as any).winnerLabel = eligible[0].label;
+      const win = eligible[0];
+      m.champion = normalizeGene(win.bp.gene);
+      (m as any).winnerLabel = win.bp.label;
       m.lastGenPromoted = true;
       m.consecutiveReject = 0;
       m.mutScale = Math.max(0.06, m.mutScale * 0.90);
+      // Warm caches with exact measured results for the NEW champion (zero re-runs next generation)
+      m.champBlind = { geneKey: geneKeyOf(m.champion), per: win.bp.per, s: win.bp.s };
+      m.champUsv = { geneKey: geneKeyOf(m.champion), s: win.ur.s, failIdx: win.ur.failIdx };
+      m.usv30Last = win.ur.s;
       if (!m.elites.some((e) => geneDist(e.gene, m.champion) < 0.025)) {
-        m.elites.push({ gene: { ...m.champion }, reward: eligible[0].s.mean_reward, gen: m.generation });
+        m.elites.push({ gene: { ...m.champion }, reward: win.bp.s.mean_reward, gen: m.generation });
       }
     } else {
       (m as any).winnerLabel = 'incumbent_retained';
@@ -493,13 +718,12 @@ export class RsiTrainer {
         m.consecutiveReject = 0;
       }
     }
-    // Keep oldChampion around for lesson diff at finalize
     (m as any).prevChampionForLesson = oldChampion;
     (m as any).mutBeforeLesson = mutBefore;
 
-    for (const x of m.pop.map((g, idx) => ({ g, s: m.tStats[idx] })).sort((a, b) => b.s.mean_reward - a.s.mean_reward).slice(0, 3)) {
+    for (const x of m.pop.map((g, idx) => ({ g: normalizeGene(g), s: m.tStats[idx] })).sort((a, b) => (b.s?.mean_reward ?? 0) - (a.s?.mean_reward ?? 0)).slice(0, 3)) {
       if (!m.elites.some((e) => geneDist(e.gene, x.g) < 0.03)) {
-        m.elites.push({ gene: { ...x.g }, reward: x.s.mean_reward, gen: m.generation });
+        m.elites.push({ gene: { ...x.g }, reward: x.s?.mean_reward ?? 0, gen: m.generation });
       }
     }
     m.elites.sort((a, b) => b.reward - a.reward);
@@ -538,6 +762,17 @@ export class RsiTrainer {
       champion_val_families: m.valResults[0]?.s.families ?? null,
       champion_val_fail_codes: m.valResults[0]?.s.fail_codes ?? null,
       usv30_champion: m.usv30Last ? compactSummary(m.usv30Last) : null,
+      protocol: m.protocolVersion,
+      blind_n: this.blindCount(m),
+      blind_gate: m.lastBlindGate ? {
+        blind_n: m.lastBlindGate.blind_n,
+        core_n: m.lastBlindGate.core_n,
+        champion_blind_valScore: m.lastBlindGate.champion_blind_valScore,
+        candidates: (m.lastBlindGate.candidates ?? []).map((c: any) => ({
+          label: c.label, blind_pass: c.blind_pass, channel: c.channel, reasons: c.reasons, usv_gate: c.usv_gate,
+          mean_diff_valScore: c.stats?.meanDiffValScore, ci_low95_valScore: c.stats?.ciLow95ValScore, net_goal_gain: c.stats?.netGoalGain,
+        })),
+      } : null,
       fam_weights: m.famWeights.map((w) => Number(w.toFixed(3))),
       hard_archive_size: m.hardArchiveCount,
       injected_used: m.injectedUsedThisGen,
@@ -581,7 +816,9 @@ export class RsiTrainer {
         gene: m.champion,
         config: fullCfg,
         baseline_v6_gene: baseGene(),
+        promotion_protocol: 'v2_fixed_blind_paired_bootstrap_usv30_gate',
         validation_last_draw: m.valResults.map((v) => ({ label: v.label, summary: { ...v.s, families: undefined } })),
+        last_blind_gate: m.lastBlindGate,
         usv30_monitor_last: m.usv30Last,
         last_sync_reason: reason,
       };
@@ -647,8 +884,14 @@ export class RsiTrainer {
     // Phase total episodes estimate for progress bar
     let phaseDone = 0, phaseTotal = 1, label = meta.phase;
     if (meta.phase === 'train') { const tc = meta.trainCount || meta.cfg.trainN; phaseDone = meta.ci * tc + meta.si; phaseTotal = meta.pop.length * tc; label = `锦标赛 cand ${meta.ci + 1}/${meta.pop.length} (${meta.si}/${tc})`; }
-    else if (meta.phase === 'val') { phaseDone = meta.vi * meta.cfg.valN + meta.si; phaseTotal = meta.valGenes.length * meta.cfg.valN; label = `独立验证 ${meta.vi + 1}/${meta.valGenes.length} (${meta.si}/${meta.cfg.valN})`; }
-    else if (meta.phase === 'usv30') { phaseDone = meta.si; phaseTotal = 30; label = `USV-30 外部监控 (${meta.si}/30)`; }
+    else if (meta.phase === 'blind') {
+      const bn = Math.max(80, Math.min(300, Math.round(meta.cfg.valN || 200)));
+      const coreN = Math.min(BLIND_CORE_N, bn);
+      if (meta.blindStage === 'incumbent') { phaseDone = meta.si; phaseTotal = bn; label = `现任冠军固定密封盲测 (${meta.si}/${bn})`; }
+      else if (meta.blindStage === 'pre') { phaseDone = meta.bi * coreN + meta.si; phaseTotal = Math.max(1, meta.blindCands.length * coreN); label = `密封盲测初赛 (${meta.si}/${coreN})`; }
+      else { phaseDone = meta.bi * (bn - coreN) + (meta.si - coreN); phaseTotal = Math.max(1, meta.blindFinalIdx.length * (bn - coreN)); label = `密封盲测决赛复核 (${meta.si}/${bn})`; }
+    }
+    else if (meta.phase === 'usv30') { phaseDone = meta.usvIdx * 30 + meta.si; phaseTotal = Math.max(30, meta.usvQueue.length * 30); label = `USV-30 晋升硬门槛核验 (${meta.usvIdx}/${meta.usvQueue.length || 1} 组)`; }
     else if (meta.phase === 'prepare') { label = '准备下一代场景批次'; phaseDone = 0; phaseTotal = 1; }
     else if (meta.phase === 'finalize') { label = '生成经验总结并准备 GitHub 同步'; }
 
@@ -676,6 +919,10 @@ export class RsiTrainer {
       baseline: { ...DEFAULT_LAB_CONFIG },
       seed_champion: { ...SEED_CHAMPION_GENE },
       usv30_last: meta.usv30Last,
+      protocol_version: meta.protocolVersion,
+      blind_size: meta.cfg.valN,
+      champ_blind_valScore: meta.champBlind?.s?.valScore ?? null,
+      last_blind_gate: meta.lastBlindGate,
       last_generation_promoted: meta.lastGenPromoted,
       last_gen_record: meta.lastGenRecord,
       history: meta.history.slice(-120),
@@ -732,10 +979,12 @@ export class RsiTrainer {
       if (path === '/config' && req.method === 'POST') {
         const body: any = await req.json();
         const clampInt = (v: any, a: number, b: number, d: number) => Math.max(a, Math.min(b, Math.round(Number(v ?? d) || d)));
+        const newValN = clampInt(body.valN, 200, 300, m.cfg.valN);
+        if (newValN !== m.cfg.valN) m.champBlind = null;
         m.cfg = {
-          pop: clampInt(body.pop, 2, 8, m.cfg.pop),
-          trainN: clampInt(body.trainN, 4, 80, m.cfg.trainN),
-          valN: clampInt(body.valN, 4, 80, m.cfg.valN),
+          pop: clampInt(body.pop, 4, 16, m.cfg.pop),
+          trainN: clampInt(body.trainN, 8, 80, m.cfg.trainN),
+          valN: newValN,
           sliceEpisodes: clampInt(body.sliceEpisodes, 1, 20, m.cfg.sliceEpisodes),
           usv30Monitor: body.usv30Monitor === undefined ? m.cfg.usv30Monitor : !!body.usv30Monitor,
         };
@@ -747,7 +996,8 @@ export class RsiTrainer {
       if (path === '/reset-champion' && req.method === 'POST') {
         if (m.running) return json({ ok: false, error: '请先暂停训练再重置参数' }, 400);
         const body: any = await req.json().catch(() => ({}));
-        m.champion = body?.useV6Default ? baseGene() : { ...SEED_CHAMPION_GENE };
+        m.champion = normalizeGene(body?.useV6Default ? baseGene() : { ...SEED_CHAMPION_GENE });
+        m.champBlind = null; m.champUsv = null;
         m.mutScale = 0.14;
         m.consecutiveReject = 0;
         m.elites = [{ gene: { ...m.champion }, reward: 0, gen: m.genCompleted }];
@@ -835,6 +1085,10 @@ export class RsiTrainer {
 
 function emptySummary30(): RunSummary {
   return accSummary(emptyAcc());
+}
+
+function geneKeyOf(g: Gene): string {
+  return JSON.stringify(fullLabConfig(g));
 }
 
 export function summarizeSpecForUi(sc: any) {

@@ -107,11 +107,13 @@ const GENE_LABELS: Array<[string, string]> = [
   ['loiter_min_spd_m', '最小泊位速'], ['xte_lead_m', 'XTE 前视距'], ['xte_max_corr_deg', '最大修正角'],
   ['rule_side_penalty', '规则侧惩罚'], ['heading_kp', '航向 Kp'], ['thrust_kp', '推力 Kp'],
   ['nogo_guard_m', '禁航保护距'], ['clearance_pref_m', '偏好净距'], ['wp_capture_m', '捕获半径'], ['wp_pass_margin_m', '过点裕度'],
+  ['safe_radius_m', '安全保护半径'], ['cpa_horizon_s', 'CPA预测窗'], ['thrust_base_pct', '基础推力%'],
 ];
 const V6_DEFAULTS: Record<string, number> = {
   final_direct_bearing_m: 0, loiter_enter_m: 50, loiter_gain: 0.14, loiter_min_spd_m: 16,
   xte_lead_m: 90, xte_max_corr_deg: 25, rule_side_penalty: 35, heading_kp: 1.75, thrust_kp: 35,
   nogo_guard_m: 25, clearance_pref_m: 62, wp_capture_m: 26, wp_pass_margin_m: 10,
+  safe_radius_m: 150, cpa_horizon_s: 60, thrust_base_pct: 76,
 };
 
 function riskColor(r: string): string {
@@ -456,7 +458,7 @@ export function CloudSupervisorApp() {
                   </span>
                 </div>
                 <button onClick={() => setShowGenes(!showGenes)} className="w-full text-left text-[10px] text-cyan-300/90 hover:text-cyan-200 cursor-pointer py-0.5">
-                  {showGenes ? '▾ 收起 13 个生效基因（对比 v6 默认）' : '▸ 展开 13 个生效基因'}
+                  {showGenes ? '▾ 收起 16 个生效基因（对比 v6 默认）' : '▸ 展开 16 个生效基因'}
                 </button>
                 {showGenes && meta.applied_gene && (
                   <div className="grid grid-cols-2 gap-1 font-mono text-[10px]">

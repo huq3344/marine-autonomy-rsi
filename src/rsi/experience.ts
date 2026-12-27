@@ -33,6 +33,9 @@ const GENE_CN: Record<string, string> = {
   loiter_min_spd_m: '末段最小泊位速度',
   loiter_gain: '末段减速增益',
   final_direct_bearing_m: '末点直指方位半径',
+  safe_radius_m: '安全保护半径',
+  cpa_horizon_s: 'CPA预测时间窗',
+  thrust_base_pct: '基础巡航推力百分比',
 };
 
 export function buildGenerationLesson(args: {
@@ -82,15 +85,15 @@ export function buildGenerationLesson(args: {
         if (Math.abs(ds) >= 15) famNotes.push(`${fk} 严格达标+到港率 ${ds >= 0 ? '+' : ''}${ds}%`);
       }
     }
-    text = `在共同随机数锦标赛与独立验证抽样裁决中，挑战者 ${args.winnerLabel} 以安全优先门控胜出：安全通过率 ${vChamp?.safety_pass}/${vChamp?.n}→${winS?.safety_pass}/${winS?.n}，strict_all ${vChamp?.strict_all}→${winS?.strict_all}，末航点到达 ${vChamp?.final_wp_reached}→${winS?.final_wp_reached}。` +
+    text = `在共同随机数训练锦标赛与固定密封盲测集配对统计裁决（bootstrap 95% CI 下界>0 或净增到港≥3）及 USV-30 安全/strict/末航点硬门槛核验后，挑战者 ${args.winnerLabel} 胜出：盲测安全通过率 ${vChamp?.safety_pass}/${vChamp?.n}→${winS?.safety_pass}/${winS?.n}，strict_all ${vChamp?.strict_all}→${winS?.strict_all}，末航点到达 ${vChamp?.final_wp_reached}→${winS?.final_wp_reached}。` +
       `主要基因调整：${topDiffs || '微调'}。` +
       (famNotes.length ? ` 改善最显著的场景族：${famNotes.slice(0, 3).join('、')}。` : '') +
       ` 搜索策略：将扰动尺度 mutScale 由 ${args.mutBefore.toFixed(3)} 收缩至 ${args.mutAfter.toFixed(3)} 以在新冠军邻域精细开发。` +
-      (args.usv30 ? ` 外部盲监控 USV-30（不参与选择）：safety ${args.usv30.safety_pass}/30，strict ${args.usv30.strict_all}/30，末航点 ${args.usv30.final_wp_reached}/30。` : '') +
+      (args.usv30 ? ` USV-30 硬门槛核验后成绩：safety ${args.usv30.safety_pass}/30，strict ${args.usv30.strict_all}/30，末航点 ${args.usv30.final_wp_reached}/30。` : '') +
       (args.injectedUsed > 0 ? ` 本代训练批次含 ${args.injectedUsed} 个手动 AI 注入场景。` : '');
   } else {
-    title = `第 ${args.gen} 代保留原冠军：验证集未过安全晋升门控（连续保留 ${args.consecutiveReject} 次）`;
-    text = `验证集原冠军基准 valScore 为 ${args.valResults[0]?.s.valScore ?? '-'}，锦标赛最强挑战者训练分 bestChallengerTrain 为 ${args.bestChallengerTrain?.valScore ?? '-'}（valScore）。但晋级需在独立验证集同时满足 safety_pass 不下降、碰撞/越界局数不增加、strict_all 降幅不超过容差、且 valScore 高出 >0.5。` +
+    title = `第 ${args.gen} 代保留原冠军：未通过固定盲测统计显著门控或 USV-30 硬门槛（连续保留 ${args.consecutiveReject} 次）`;
+    text = `固定密封盲测集上原冠军基准 valScore 为 ${args.valResults[0]?.s.valScore ?? '-'}，锦标赛最强挑战者训练分 bestChallengerTrain 为 ${args.bestChallengerTrain?.valScore ?? '-'}（valScore）。协议 v2 要求：盲测安全与碰撞/越界不恶化，且配对净收益满足 bootstrap 95% CI 下界>0（或净增到港≥3 且场景族安全零退化），并通过 USV-30 safety/strict/末航点均不下降的硬门槛，方可晋升。` +
       (bestCh ? ` 本轮最强挑战者验证集表现为 safety ${bestCh.safety_pass}/${bestCh.n}、strict ${bestCh.strict_all}、strict_goal ${bestCh.strict_goal}、valScore ${bestCh.valScore}（碰撞 ${bestCh.collisions_episodes} 局、越界 ${bestCh.fence_episodes} 局），未满足全部晋升条件。` : '') +
       (args.consecutiveReject < 2
         ? ` 经验：训练批次的表观优势可能是对当前抽样批次的过拟合，维持泛化更稳健的原冠军（mutScale 保持 ${args.mutAfter.toFixed(3)}）。`
@@ -133,7 +136,7 @@ export function renderExperienceMd(lessons: Lesson[], stateSummary: {
   lines.push(`> 当前完成代数：**第 ${stateSummary.generation} 代**；累计仿真评测：**${stateSummary.totalEpisodes} 局**（物理仿真时长约 **${stateSummary.simHours.toFixed(1)} 小时**）。`);
   lines.push(`> 在线仓库：${stateSummary.githubRepo ?? 'huq3344/marine-autonomy-rsi'}（每次晋升或手动同步自动原子提交）。`);
   lines.push('');
-  lines.push('## 当前冠军参数（13 个有效 LabConfig 基因）');
+  lines.push('## 当前冠军参数（16 个有效 LabConfig 基因，协议 v2）');
   lines.push('');
   lines.push('| 参数 | 中文含义 | 当前值 |');
   lines.push('| --- | --- | --- |');
@@ -143,7 +146,7 @@ export function renderExperienceMd(lessons: Lesson[], stateSummary: {
   if (stateSummary.lastUsv30) {
     const u = stateSummary.lastUsv30;
     lines.push('');
-    lines.push(`## 最新外部监控（USV-30 原始基准，不参与训练选择）`);
+    lines.push(`## 最新 USV-30 基准（晋升硬门槛：safety / strict / 末航点到达均不得下降）`);
     lines.push(`- safety_pass: **${u.safety_pass}/30**，strict_all: **${u.strict_all}/30**，strict_goal: **${u.strict_goal}/30**，末航点到达: **${u.final_wp_reached}/30**，碰撞局数: **${u.collisions_episodes}**，越界局数: **${u.fence_episodes}**。`);
   }
   lines.push('');
@@ -152,7 +155,7 @@ export function renderExperienceMd(lessons: Lesson[], stateSummary: {
   lines.push('- **决策内核同源**：Rust `marine-autonomy` 编译为 `wasm32-unknown-unknown`（零外部依赖、纯 `std`），在 Worker/DO 内调用与 TCP 服务完全相同的 `handle_message_state` NDJSON 接口（本机已做 302 条报文逐字节一致验证）。');
   lines.push('- **物理与传感器同源**：USV Sim Lab 原生 50 Hz RK4 水动力与 `SensorSuite` 故障注入原样在 Worker/DO 内运行；决策层仅消费 GNSS/罗经/STW/SOG/link_ok/AIS/雷达观测，绝不读取真值。');
   lines.push('- **共同随机数锦标赛**：同代所有候选基因在完全相同的场景批次与传感器种子上比拼，消除抽样噪声。');
-  lines.push('- **三级隔离晋升**：训练集（每代新采样+硬例变异+手动注入）→ 确定性封存验证池轮换抽样（仅裁决晋升）→ 封存盲测池与 USV-30 外部监控（绝不反向调参）。晋升硬约束：safety 不降、碰撞/越界局数不增、strict 降幅在容差内、valScore 至少 +0.5。');
+  lines.push('- **协议 v2 固定密封盲测与统计晋升**：训练集（每代新采样+硬例变异+USV-30 末航点瓶颈专项）→ 固定 200 局密封盲测集（现任冠军逐局结果缓存，挑战者与现任在完全相同考题上配对）→ 统计预筛（安全不降 + bootstrap 95% CI 下界>0 或净增到港≥3 且族安全零退化）→ USV-30 硬门槛（safety/strict/末航点到达均不得下降），杜绝小样本噪声换冠军。');
   lines.push('- **持续自适应**：晋升收缩扰动尺度、连续拒绝放大扰动尺度、短板场景族课程加权、硬例档案对抗变异。');
   lines.push('');
   lines.push('## 历代自动经验记录（最新在前）');

@@ -5,6 +5,7 @@
     clearance_pref_m: [48, 105], wp_capture_m: [20, 36], wp_pass_margin_m: [6, 17],
     loiter_enter_m: [45, 120], loiter_min_spd_m: [8, 24], loiter_gain: [0.09, 0.32],
     final_direct_bearing_m: [0, 160],
+    safe_radius_m: [90, 220], cpa_horizon_s: [40, 120], thrust_base_pct: [55, 96],
   };
   const GENE_CN = {
     xte_lead_m: 'XTE 前视修正距离', xte_max_corr_deg: 'XTE 最大航向修正角', rule_side_penalty: '规则转向侧偏好惩罚',
@@ -12,6 +13,7 @@
     clearance_pref_m: '偏好净距', wp_capture_m: '航点捕获半径', wp_pass_margin_m: '过航点裕度',
     loiter_enter_m: '末段减速进入距离', loiter_min_spd_m: '末段最小泊位速度', loiter_gain: '末段减速增益',
     final_direct_bearing_m: '末点直指方位半径',
+    safe_radius_m: '安全保护半径', cpa_horizon_s: 'CPA预测时间窗', thrust_base_pct: '基础巡航推力',
   };
   const FAM_SHORT = {
     R1_track_env: 'R1 循迹环境', R2_colregs_single: 'R2 单船规则', R3_multi_ship: 'R3 多船会遇',
