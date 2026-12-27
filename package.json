@@ -1,0 +1,12 @@
+{
+  "name": "marine-autonomy-rsi",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:wasm": "cd wasm && CARGO_TARGET_DIR=./target cargo build --release --target wasm32-unknown-unknown && cp target/wasm32-unknown-unknown/release/marine_wasm_bridge.wasm ../src/bridge.wasm",
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "deploy:pages": "wrangler pages deploy pages --project-name=marine-autonomy-rsi"
+  }
+}

@@ -1,0 +1,146 @@
+/**
+ * Cloudflare Worker entry: REST API for the AI-injection RSI training lab.
+ * Static frontend is served by Cloudflare Pages (`pages/`), calling this API
+ * cross-origin via CORS.
+ */
+import bridgeModule from './bridge.wasm';
+import { FAMILIES, generateScenario, mutateScenario, RNG, makeFault, ALL_FAULTS, type Spec } from './rsi/scenario_gen.ts';
+import { WasmBridge, runEpisode } from './rsi/evaluator.ts';
+import { baseGene, type Gene } from './rsi/genes.ts';
+
+export { RsiTrainer } from './trainer.ts';
+
+interface Env {
+  TRAINER: DurableObjectNamespace;
+  GITHUB_TOKEN?: string;
+  GITHUB_REPO?: string;
+  GH_BRANCH?: string;
+}
+
+const CORS = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET,POST,OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type',
+  'Content-Type': 'application/json; charset=utf-8',
+};
+
+function json(obj: any, status = 200): Response {
+  return new Response(JSON.stringify(obj), { status, headers: CORS });
+}
+
+function stub(env: Env) {
+  const id = env.TRAINER.idFromName('global-rsi-trainer');
+  return env.TRAINER.get(id);
+}
+
+export default {
+  async fetch(req: Request, env: Env, ctx: any): Promise<Response> {
+    const url = new URL(req.url);
+    const path = url.pathname;
+    if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
+
+    try {
+      if (path === '/' || path === '/health') {
+        return json({
+          ok: true,
+          service: 'marine-autonomy-rsi-worker',
+          lab: 'Rust marine-autonomy × USV Sim Lab 联合数字孪生实验室',
+          transport: 'Rust marine-autonomy compiled to WASM (NDJSON in-memory bridge, TCP-protocol identical)',
+          physics: 'USV Sim Lab native RK4 50Hz + SensorSuite + 11 fault types (unmodified logic)',
+          endpoints: ['/api/status', '/api/start', '/api/pause', '/api/config', '/api/inject', '/api/preview', '/api/sync', '/api/reset-champion'],
+        });
+      }
+
+      // Immediate single-scenario cloud evaluation with current champion (and optional v6 baseline comparison)
+      if (path === '/api/preview' && req.method === 'POST') {
+        const body: any = await req.json().catch(() => ({}));
+        let sc: Spec;
+        if (body.scenario && Array.isArray(body.scenario.waypoints) && body.scenario.waypoints.length >= 2) {
+          sc = body.scenario as Spec;
+        } else {
+          const family = typeof body.family === 'string' && FAMILIES.includes(body.family)
+            ? body.family : FAMILIES[Math.floor(Math.random() * FAMILIES.length)];
+          const seed = Number(body.seed) > 0 ? Number(body.seed) : (Math.floor(Date.now() % 50_000_000) + 30_000_000);
+          const intensity = Math.max(0, Math.min(1, Number(body.intensity ?? 0.35)));
+          const mode = (['jitter', 'adversarial', 'crossover'].includes(body.mode) ? body.mode : 'adversarial') as 'jitter' | 'adversarial' | 'crossover';
+          const base = generateScenario(family, seed, { tag: 'manual_preview', gen: 0 });
+          sc = intensity > 0.02 ? mutateScenario(base, seed + 101, Math.max(0.1, intensity), mode) : base;
+          const fault = body.fault && body.fault !== 'none' && (ALL_FAULTS as string[]).includes(body.fault) ? body.fault : null;
+          if (fault) {
+            const rng = new RNG(seed + 999);
+            const extra = makeFault(rng, fault as any, rng.range(15, 35), sc.duration_s - 15, 77);
+            sc.scheduled_faults = sc.scheduled_faults.filter((f: any) => f.type !== fault).concat(extra);
+          }
+          sc.id = `preview-${family}-${seed}`;
+          sc.lineage = { seed, gen: 0, tag: `preview:${mode}${fault ? ':' + fault : ''}` };
+        }
+
+        const doStub = stub(env);
+        const stResp = await doStub.fetch('https://internal/status');
+        const st: any = await stResp.json();
+        const champion: Gene = st.champion || baseGene();
+
+        const brBase = new WasmBridge(bridgeModule as unknown as WebAssembly.Module);
+        const brChamp = new WasmBridge(bridgeModule as unknown as WebAssembly.Module);
+        const compare = body.compare !== false;
+        const outBase = compare ? runEpisode(brBase, sc, baseGene(), { captureTrace: true }) : null;
+        const outChamp = runEpisode(brChamp, sc, champion, { captureTrace: true });
+
+        const brief = (r: any) => r ? {
+          safety_pass: r.safety_pass, strict_all: r.strict_all, strict_goal: r.strict_goal,
+          final_wp_reached: r.final_wp_reached, final_wp_dist_m: r.final_wp_dist_m,
+          min_range_m: r.min_range_m, max_xte_m: r.max_xte_m, mean_xte_m: r.mean_xte_m,
+          collisions: r.collisions, fence_breaches: r.fence_breaches, rule_cited: r.rule_cited,
+          failsafe_triggered: r.failsafe_triggered, fail_codes: r.fail_codes, reward: r.reward,
+          triggered_rules: r.triggered_rules, route_completion: r.route_completion,
+          trail: r.trail, targets_trail: r.targets_trail, wall_ms: r.wall_ms,
+        } : null;
+
+        const scenarioView = {
+          id: sc.id, name: sc.name, family: sc.family, description: sc.description, model: sc.model,
+          duration_s: sc.duration_s, target_speed_ms: sc.target_speed_ms,
+          waypoints: sc.waypoints, no_go_zones: sc.no_go_zones,
+          ownship_init: sc.ownship_init, pass_criteria: sc.pass_criteria,
+          scheduled_faults: sc.scheduled_faults, origin: sc.origin,
+          targets: (sc.targets ?? []).map((t: any) => ({
+            id: t.id, name: t.name, kind: t.kind, north_m: t.north_m, east_m: t.east_m,
+            heading_rad: t.heading_rad, speed_ms: t.speed_ms, behavior: t.behavior, length_m: t.length_m,
+          })),
+        };
+
+        const previewSummary = {
+          scenario_id: sc.id, family: sc.family, ts: new Date().toISOString(),
+          champion_strict: outChamp.strict_all, champion_goal: outChamp.final_wp_reached,
+          baseline_strict: outBase?.strict_all ?? null, baseline_goal: outBase?.final_wp_reached ?? null,
+        };
+        ctx?.waitUntil?.(doStub.fetch('https://internal/preview-record', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(previewSummary),
+        }));
+
+        return json({
+          ok: true,
+          scenario: scenarioView,
+          champion_gene: champion,
+          baseline: brief(outBase),
+          champion: brief(outChamp),
+        });
+      }
+
+      // Forward standard control/training routes to the singleton Durable Object
+      if (path.startsWith('/api/')) {
+        const target = 'https://internal/' + path.slice('/api/'.length) + url.search;
+        const resp = await stub(env).fetch(target, {
+          method: req.method,
+          headers: { 'Content-Type': req.headers.get('Content-Type') || 'application/json' },
+          body: req.method === 'GET' || req.method === 'HEAD' ? undefined : await req.arrayBuffer(),
+        });
+        const text = await resp.text();
+        return new Response(text, { status: resp.status, headers: CORS });
+      }
+
+      return json({ ok: false, error: `unknown route ${path}` }, 404);
+    } catch (e: any) {
+      return json({ ok: false, error: String(e?.message ?? e) }, 500);
+    }
+  },
+};

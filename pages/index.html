@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Rust marine-autonomy × USV Sim Lab 联合数字孪生实验室 · AI 注入训练</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="hero">
+      <div class="hero-left">
+        <div class="eyebrow"><span class="dot pulse" id="connDot"></span><span id="connText">正在连接云端 Worker…</span></div>
+        <h1>Rust marine-autonomy <span class="times">×</span> USV Sim Lab</h1>
+        <div class="subtitle">联合数字孪生实验室 · <strong>AI 注入训练平台</strong></div>
+        <p class="desc">
+          Cloudflare Durable Objects 7×24 小时持续自迭代 ｜ Rust 决策内核编译为 WebAssembly（内存 NDJSON 桥，与原 TCP 协议逐字节一致）＋ USV Sim Lab 原生 50 Hz RK4 水动力与 SensorSuite 故障注入。
+          每次晋升自动总结经验并提交参数到 GitHub。
+        </p>
+      </div>
+      <div class="hero-actions">
+        <div class="api-row">
+          <label for="apiBaseInput">Worker API</label>
+          <input id="apiBaseInput" type="text" placeholder="https://marine-autonomy-rsi.<sub>.workers.dev" />
+          <button id="saveApiBtn" class="btn btn-ghost btn-sm">连接</button>
+        </div>
+        <div class="btn-row">
+          <button id="startBtn" class="btn btn-primary">▶ 开始持续迭代</button>
+          <button id="pauseBtn" class="btn btn-warn">⏸ 暂停</button>
+          <button id="syncBtn" class="btn btn-ghost">⇅ 立即同步 GitHub</button>
+        </div>
+        <div class="gh-line" id="ghLine">
+          <span>GitHub 参数库：</span>
+          <a id="ghRepoLink" href="https://github.com/huq3344/marine-autonomy-rsi" target="_blank" rel="noopener">huq3344/marine-autonomy-rsi</a>
+          <span id="ghCommitSpan" class="muted"></span>
+        </div>
+      </div>
+    </header>
+
+    <section class="kpi-grid" id="kpiGrid">
+      <div class="kpi card"><div class="kpi-label">训练代数 / 状态</div><div class="kpi-val" id="kpiGen">—</div><div class="kpi-sub" id="kpiPhase">—</div><div class="bar"><div id="phaseBar" style="width:0%"></div></div></div>
+      <div class="kpi card"><div class="kpi-label">累计评测局数</div><div class="kpi-val" id="kpiEps">—</div><div class="kpi-sub" id="kpiSimH">物理仿真 0 h</div></div>
+      <div class="kpi card"><div class="kpi-label">扰动尺度 mutScale</div><div class="kpi-val" id="kpiMut">—</div><div class="kpi-sub" id="kpiArch">硬例档案 —</div></div>
+      <div class="kpi card"><div class="kpi-label">USV-30 外部监控（冠军）</div><div class="kpi-val" id="kpiUsv">—</div><div class="kpi-sub" id="kpiUsvSub">safety / strict / 末航点</div></div>
+      <div class="kpi card"><div class="kpi-label">手动注入队列</div><div class="kpi-val" id="kpiInj">—</div><div class="kpi-sub" id="kpiInjSub">下一代自动混入训练池</div></div>
+      <div class="kpi card"><div class="kpi-label">耗时预算 / 云分片</div><div class="kpi-val" id="kpiSlice">—</div><div class="kpi-sub" id="kpiWall">—</div></div>
+    </section>
+
+    <div class="grid-main">
+      <!-- Left column: AI injection + scenario queue -->
+      <section class="card panel col-left">
+        <div class="panel-head">
+          <h2>AI 随机场景与故障注入</h2>
+          <span class="badge">生成 9 族 × 11 类故障</span>
+        </div>
+        <div class="form-grid">
+          <label>场景族
+            <select id="injFamily">
+              <option value="random">随机混合（按课程权重）</option>
+              <option value="R1_track_env">R1 开阔水域循迹与环境流风</option>
+              <option value="R2_colregs_single">R2 单船 COLREGs 相遇</option>
+              <option value="R3_multi_ship">R3 多船密集交叉会遇</option>
+              <option value="R4_narrow_channel">R4 狭窄航道与禁航区约束</option>
+              <option value="R5_fishing_farm">R5 渔船/养殖区复杂障碍</option>
+              <option value="R6_sensor_act_fault">R6 传感器与执行器故障</option>
+              <option value="R7_adversarial_turn">R7 目标非合作机动转向</option>
+              <option value="R8_fog_high_sea">R8 浓雾低能见度与恶劣海况</option>
+              <option value="R9_mmg_mismatch">R9 MMG 3-DOF 模型失配</option>
+            </select>
+          </label>
+          <label>演化注入模式
+            <select id="injMode">
+              <option value="adversarial">对抗强化 adversarial</option>
+              <option value="jitter">随机扰动 jitter</option>
+              <option value="crossover">跨场景交叉 crossover</option>
+            </select>
+          </label>
+          <label>附加故障注入
+            <select id="injFault">
+              <option value="none">不强制附加（保留场景自带）</option>
+              <option value="gnss_loss">GNSS 丢失 gnss_loss</option>
+              <option value="gnss_drift">GNSS 漂移 gnss_drift</option>
+              <option value="gnss_spoof">GNSS 欺骗 gnss_spoof</option>
+              <option value="ais_silence">AIS 静默 ais_silence</option>
+              <option value="ais_ghost">AIS 幽灵船 ais_ghost</option>
+              <option value="ais_mmsi_jump">MMSI 跳变 ais_mmsi_jump</option>
+              <option value="radar_fail">雷达失效 radar_fail</option>
+              <option value="rudder_jam">舵机卡死 rudder_jam</option>
+              <option value="rudder_slow">舵机迟滞 rudder_slow</option>
+              <option value="thrust_decay">推力衰减 thrust_decay</option>
+              <option value="link_loss">通信断链 link_loss</option>
+            </select>
+          </label>
+          <label>注入数量
+            <input id="injCount" type="number" min="1" max="16" value="4" />
+          </label>
+          <label class="span-2">变异强度 <span class="mono" id="injIntLabel">0.55</span>
+            <input id="injIntensity" type="range" min="0.05" max="1" step="0.05" value="0.55" />
+          </label>
+        </div>
+        <div class="btn-row">
+          <button id="injectBtn" class="btn btn-primary">＋ 注入到训练池</button>
+          <button id="previewBtn" class="btn btn-accent">⚡ 立即云端试跑并对比轨迹</button>
+        </div>
+        <div class="hint" id="injectMsg">注入的场景将在下一代准备训练批次时混入（最多占 25% 槽位），若触发失败则进入硬例档案继续对抗演化。</div>
+        <div id="injectedList" class="inj-list"></div>
+
+        <div class="sub-head">
+          <h3>批次与迭代参数</h3>
+        </div>
+        <div class="form-grid compact">
+          <label>种群规模 pop <input id="cfgPop" type="number" min="2" max="8" value="4" /></label>
+          <label>锦标赛局数 trainN <input id="cfgTrainN" type="number" min="12" max="80" value="30" /></label>
+          <label>验证局数 valN <input id="cfgValN" type="number" min="12" max="80" value="30" /></label>
+          <label>单分片最大局数 <input id="cfgSlice" type="number" min="1" max="20" value="6" /></label>
+        </div>
+        <div class="btn-row">
+          <button id="saveCfgBtn" class="btn btn-ghost btn-sm">保存批次配置</button>
+          <button id="resetSeedBtn" class="btn btn-ghost btn-sm" title="暂停状态下重置为本地7代冠军种子">重置为种子参数</button>
+          <button id="resetV6Btn" class="btn btn-ghost btn-sm">重置为 v6 默认</button>
+        </div>
+      </section>
+
+      <!-- Right column: 2D sea map & preview -->
+      <section class="card panel col-right">
+        <div class="panel-head">
+          <h2>2D 海图实时轨迹对比 · v6 默认 vs 当前冠军</h2>
+          <span class="badge" id="mapScenarioBadge">点击「立即云端试跑」</span>
+        </div>
+        <div class="canvas-wrap">
+          <canvas id="seaCanvas" width="1100" height="640"></canvas>
+        </div>
+        <div class="legend">
+          <span><i class="sw" style="background:#38bdf8"></i>当前冠军轨迹</span>
+          <span><i class="sw" style="background:#f97316"></i>v6 默认轨迹</span>
+          <span><i class="sw" style="background:rgba(239,68,68,.45);border:1px solid #ef4444"></i>禁航区</span>
+          <span><i class="sw" style="background:#e2e8f0"></i>参考航线 / 航点</span>
+          <span><i class="sw" style="background:#a78bfa"></i>目标船轨迹</span>
+          <span><i class="sw" style="background:#facc15"></i>末航点 60m 到达圈</span>
+        </div>
+        <div id="previewMetrics" class="preview-metrics muted">尚未运行试跑。试跑在云端 Worker 内存中以真实 Rust WASM + RK4 物理执行（仅向决策层发送传感器观测）。</div>
+      </section>
+    </div>
+
+    <div class="grid-bottom">
+      <section class="card panel">
+        <div class="panel-head">
+          <h2>进化与外部监控曲线</h2>
+          <span class="badge">验证集裁决分 / USV-30 严格达标</span>
+        </div>
+        <div class="canvas-wrap">
+          <canvas id="curveCanvas" width="1100" height="420"></canvas>
+        </div>
+        <div class="legend">
+          <span><i class="sw" style="background:#38bdf8"></i>冠军验证 valScore</span>
+          <span><i class="sw" style="background:#34d399"></i>USV-30 strict_all</span>
+          <span><i class="sw" style="background:#facc15"></i>USV-30 末航点 goal</span>
+          <span><i class="sw" style="background:#a78bfa"></i>USV-30 safety</span>
+        </div>
+      </section>
+
+      <section class="card panel">
+        <div class="panel-head">
+          <h2>九大场景族通过率与课程权重</h2>
+          <span class="badge" id="famGenLabel">最近验证批次</span>
+        </div>
+        <div id="famBars" class="fam-bars muted">暂无验证族数据</div>
+      </section>
+    </div>
+
+    <div class="grid-bottom">
+      <section class="card panel">
+        <div class="panel-head">
+          <h2>冠军基因参数（13 个有效 LabConfig 参数）</h2>
+          <span class="badge">完整配置同步至 rsi/champion_config.json</span>
+        </div>
+        <div class="table-wrap">
+          <table id="geneTable">
+            <thead><tr><th>参数</th><th>中文含义</th><th>冠军值</th><th>v6 默认</th><th>偏移</th><th>搜索区间位置</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="card panel">
+        <div class="panel-head">
+          <h2>自动经验总结流</h2>
+          <a id="expMdLink" href="https://github.com/huq3344/marine-autonomy-rsi/blob/main/rsi/EXPERIENCE.md" target="_blank" rel="noopener" class="link">GitHub EXPERIENCE.md ↗</a>
+        </div>
+        <div id="lessonsFeed" class="lessons muted">暂无经验记录</div>
+      </section>
+    </div>
+
+    <footer class="footer">
+      <span>反作弊边界：Rust 决策层仅消费 SensorObservation（GNSS / 罗经 / STW / SOG / link_ok / AIS / 雷达 / 能见度），仿真真值仅用于物理积分、指标评分与坐标转换。</span>
+      <span>USV Sim Lab 原生源码零修改复用 ｜ marine-autonomy 纯 std 零外部 crate WASM 构建</span>
+    </footer>
+  </div>
+
+  <script src="./config.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>

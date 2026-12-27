@@ -1,0 +1,18 @@
+name = "marine-autonomy-rsi"
+main = "src/worker.ts"
+compatibility_date = "2025-12-01"
+
+[vars]
+GITHUB_REPO = "huq3344/marine-autonomy-rsi"
+GH_BRANCH = "main"
+
+[[durable_objects.bindings]]
+name = "TRAINER"
+class_name = "RsiTrainer"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RsiTrainer"]
+
+[observability]
+enabled = true
