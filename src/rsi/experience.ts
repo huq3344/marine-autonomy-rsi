@@ -136,13 +136,19 @@ export function renderExperienceMd(lessons: Lesson[], stateSummary: {
   lines.push(`> 当前完成代数：**第 ${stateSummary.generation} 代**；累计仿真评测：**${stateSummary.totalEpisodes} 局**（物理仿真时长约 **${stateSummary.simHours.toFixed(1)} 小时**）。`);
   lines.push(`> 在线仓库：${stateSummary.githubRepo ?? 'huq3344/marine-autonomy-rsi'}（每次晋升或手动同步自动原子提交）。`);
   lines.push('');
-  lines.push('## 当前冠军参数（16 个有效 LabConfig 基因，协议 v2）');
+  const modeTxt = Number(stateSummary.championGene.pol_mode ?? 1) === 0 ? '显式代价权重' : 'PolicyModel 代价权重网络';
+  lines.push('## 当前冠军 LabConfig 参数（16 个 LabConfig 基因，协议 v3：策略代价 ES + SimplexShield 安全盾）');
   lines.push('');
   lines.push('| 参数 | 中文含义 | 当前值 |');
   lines.push('| --- | --- | --- |');
   for (const k of GENE_KEYS) {
     lines.push(`| \`${k}\` | ${GENE_CN[k] ?? k} | ${stateSummary.championGene[k]} |`);
   }
+  lines.push('');
+  lines.push(`### 学习策略与安全盾（pol_mode: ${modeTxt}，SimplexShield 硬保护开启）`);
+  lines.push(`- 代价权重乘子 [j_clear, j_track, j_prog, j_smooth]：\`[0,1,2,3].map(i => stateSummary.championGene['pw'+i] ?? 1).join(', ')\``);
+  lines.push(`- 策略子空间坐标 z L2 范数：${Math.hypot(...Array.from({ length: 12 }, (_, i) => Number(stateSummary.championGene['pz' + i] ?? 0))).toFixed(3)}`);
+  lines.push(`- SimplexShield：\`shield_min_cpa_m=${stateSummary.championGene.shield_min_cpa_m ?? 45}\`、\`shield_hold_ms=${stateSummary.championGene.shield_hold_ms ?? 8000}\`、候选重规划间隔 \`pol_replan_every=${stateSummary.championGene.pol_replan_every ?? 2}\` 控制周期`);
   if (stateSummary.lastUsv30) {
     const u = stateSummary.lastUsv30;
     lines.push('');

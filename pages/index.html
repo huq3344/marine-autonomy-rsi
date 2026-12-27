@@ -110,7 +110,7 @@
         <div id="injectedList" class="inj-list"></div>
 
         <div class="sub-head">
-          <h3>批次与迭代参数 <span class="badge" style="font-size:11px">协议 v2 · 固定盲测+统计显著晋升+USV-30硬门槛</span></h3>
+          <h3>批次与迭代参数 <span class="badge" style="font-size:11px">协议 v3 · 策略代价ES+Simplex盾 + 固定盲测显著晋升 + USV-30硬门槛</span></h3>
         </div>
         <div class="form-grid compact">
           <label>种群规模 pop <input id="cfgPop" type="number" min="4" max="16" value="8" /></label>
@@ -175,7 +175,7 @@
     <div class="grid-bottom">
       <section class="card panel">
         <div class="panel-head">
-          <h2>冠军基因参数（16 个有效 LabConfig 参数 · 含安全保护半径/CPA窗/基础推力）</h2>
+          <h2>冠军基因参数（16 个 LabConfig 参数 + 学习策略代价权重 + Simplex 安全盾）</h2>
           <span class="badge">完整配置同步至 rsi/champion_config.json</span>
         </div>
         <div class="table-wrap">
@@ -184,6 +184,7 @@
             <tbody></tbody>
           </table>
         </div>
+        <div id="policyBox" class="muted" style="margin-top:10px;font-size:12px;line-height:1.7;padding:8px 10px;border:1px solid rgba(34,211,238,.2);border-radius:8px;background:rgba(8,47,73,.25)"></div>
       </section>
 
       <section class="card panel">

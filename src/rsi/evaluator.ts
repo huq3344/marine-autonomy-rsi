@@ -10,10 +10,10 @@
  * Ground truth is used solely for metric recording and NED<->WGS84 conversion.
  */
 import { cloneTargets, stepTargets } from '../usv_sim/scenarios.ts';
-import { createInitialSimState, stepHydrodynamics, DEFAULT_DT_S } from '../usv_sim/physics.ts';
+import { createInitialSimState, stepHydrodynamics, DEFAULT_DT_S, DEFAULT_VESSEL_PARAMS } from '../usv_sim/physics.ts';
 import { SensorSuite, extractActuatorFaults, getActiveFaults } from '../usv_sim/sensors.ts';
 import { nedToWgs84, DEG2RAD, RAD2DEG, computeCpaTcpa, pointInPolygon, distanceToPolygon } from '../usv_sim/coords.ts';
-import { fullLabConfig, type Gene } from './genes.ts';
+import { fullLabConfig, policyBlockFromGene, type Gene } from './genes.ts';
 
 export interface WasmExports {
   memory: WebAssembly.Memory;
@@ -87,6 +87,8 @@ export interface EpisodeOutcome {
   reward: number;
   wall_ms: number;
   sensor_seed: number;
+  shield_interventions?: number;
+  shield_baseline_steps?: number;
   trail?: Array<[number, number]>;
   targets_trail?: Array<Array<[number, number]>>;
 }
@@ -125,6 +127,12 @@ export function computeReward(r: any): number {
 export interface RunEpisodeOpts {
   captureTrace?: boolean;
   rawConfig?: Record<string, number | string>;
+  /** Override policy block (e.g. `{enabled:false}` for pure v6 baseline, or `use_shield:false` for ablation). */
+  policyOverride?: Record<string, unknown>;
+  /** Optional raw plot perception block (Step 3) passed to Rust TrackManager bridge. */
+  perception?: Record<string, unknown>;
+  /** Optional custom VesselParams partial override (Step 3 cross-hull robustness). */
+  vesselParams?: Partial<import('../usv_sim/types.ts').VesselParams>;
 }
 
 export function runEpisode(br: WasmBridge, sc: any, gene?: Gene, opts?: RunEpisodeOpts): EpisodeOutcome {
@@ -146,6 +154,7 @@ export function runEpisode(br: WasmBridge, sc: any, gene?: Gene, opts?: RunEpiso
 
   let minRange = Infinity, minCpaPred = Infinity, maxXte = 0, sumXte = 0, xteN = 0;
   let collisions = 0, fenceBreaches = 0, rudderSat = 0, failsafe = false, minNogoDist = Infinity;
+  let shieldInterv = 0, shieldBaseSteps = 0;
   const rules = new Set<string>();
   const trail: Array<[number, number]> | undefined = opts?.captureTrace
     ? [[Number(state.north_m.toFixed(1)), Number(state.east_m.toFixed(1))]]
@@ -168,6 +177,8 @@ export function runEpisode(br: WasmBridge, sc: any, gene?: Gene, opts?: RunEpiso
     })),
     cruise_speed_ms: sc.target_speed_ms,
     config: opts?.rawConfig ? { dt_s: ctrlDt, ...opts.rawConfig } : fullCfg,
+    policy: opts?.policyOverride ?? policyBlockFromGene(gene),
+    ...(opts?.perception ? { perception: opts.perception } : {}),
   });
 
   const segLens: number[] = [];
@@ -222,6 +233,8 @@ export function runEpisode(br: WasmBridge, sc: any, gene?: Gene, opts?: RunEpiso
     const active = getActiveFaults(sc.scheduled_faults, state.sim_time_s);
     const actFault = extractActuatorFaults(active, state.rudder_actual_rad);
 
+    if (lastResp.shield_intervention_count) shieldInterv = lastResp.shield_intervention_count;
+    if (lastResp.shield_using_baseline) shieldBaseSteps++;
     if (lastResp.limited && String(lastResp.limit_reason).includes('rudder_sat')) rudderSat++;
     if (lastResp.failsafe) failsafe = true;
     if (lastResp.rule) rules.add(lastResp.rule);
@@ -253,7 +266,7 @@ export function runEpisode(br: WasmBridge, sc: any, gene?: Gene, opts?: RunEpiso
       }
     }
 
-    state = stepHydrodynamics(state, cmd, sc.model, sc.env, dt, undefined, actFault);
+    state = stepHydrodynamics(state, cmd, sc.model, sc.env, dt, opts?.vesselParams ? ({ ...DEFAULT_VESSEL_PARAMS, ...opts.vesselParams } as any) : undefined, actFault);
     stepTargets(targets, dt, { north_m: state.north_m, east_m: state.east_m });
   }
 
@@ -334,6 +347,8 @@ export function runEpisode(br: WasmBridge, sc: any, gene?: Gene, opts?: RunEpiso
     reward: 0,
     wall_ms: Date.now() - t0,
     sensor_seed: sensorSeed,
+    shield_interventions: shieldInterv,
+    shield_baseline_steps: shieldBaseSteps,
     ...(trail ? { trail } : {}),
     ...(targetsTrail ? { targets_trail: targetsTrail } : {}),
   };

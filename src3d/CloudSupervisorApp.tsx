@@ -475,6 +475,13 @@ export function CloudSupervisorApp() {
                     })}
                   </div>
                 )}
+                {meta.applied_gene && (
+                  <div className="text-[10px] font-mono bg-emerald-950/25 border border-emerald-800/40 rounded px-2 py-1.5 text-emerald-200/90 leading-relaxed">
+                    <div>策略模式: {Number(meta.applied_gene.pol_mode ?? 1) === 0 ? '显式代价权重ES' : 'PolicyModel代价网络ES'} · Simplex安全盾 <span className="text-emerald-300 font-bold">ON</span></div>
+                    <div>代价乘子: {[0, 1, 2, 3].map((i) => Number(meta.applied_gene[`pw${i}`] ?? 1).toFixed(2)).join(' / ')}</div>
+                    <div>盾CPA阈值: {Number(meta.applied_gene.shield_min_cpa_m ?? 45).toFixed(0)}m · 驻留: {(Number(meta.applied_gene.shield_hold_ms ?? 8000) / 1000).toFixed(1)}s</div>
+                  </div>
+                )}
                 {meta.session_stats && (
                   <div className="text-[10px] font-mono text-slate-400 pt-1 border-t border-slate-800 flex justify-between">
                     <span>直播已完成 {meta.session_stats.episodes} 局新场景</span>
@@ -502,6 +509,11 @@ export function CloudSupervisorApp() {
                   <span className="px-1.5 py-0.5 bg-[#131C2E] rounded text-slate-300">{rust.behavior}</span>
                   {rust.gnss_spoofed && <span className="px-1.5 py-0.5 bg-rose-950 border border-rose-500/50 rounded text-rose-200">GNSS 欺骗拒绝·DR 推算</span>}
                   {rust.failsafe && <span className="px-1.5 py-0.5 bg-rose-900 rounded text-white">链路中断保护停船</span>}
+                  {rust.shield_intervention_count !== undefined && (
+                    <span className={`px-1.5 py-0.5 rounded border ${rust.shield_using_baseline ? 'border-amber-500/60 bg-amber-950/50 text-amber-200' : 'border-emerald-600/50 bg-emerald-950/40 text-emerald-200'}`} title={rust.shield_reason || ''}>
+                      安全盾: {rust.shield_using_baseline ? '接管兜底(BC)' : '放行学习策略(AH)'} · 干预{rust.shield_intervention_count}次
+                    </span>
+                  )}
                   {meta.expected_rule && (
                       <span className={`px-1.5 py-0.5 rounded border ${meta.rule_cited_live ? 'border-emerald-500/50 text-emerald-300 bg-emerald-950/40' : 'border-slate-700 text-slate-400'}`}>
                         期望规则 {meta.expected_rule}: {meta.rule_cited_live ? '已引用 ✓' : '待触发'}

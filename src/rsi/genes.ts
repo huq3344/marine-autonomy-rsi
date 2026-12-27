@@ -50,9 +50,59 @@ export const GENE_BOUNDS: Record<string, [number, number]> = {
 
 export const GENE_KEYS = Object.keys(GENE_BOUNDS);
 
+// Step 2: policy + Simplex shield genome fields (kept separate from LabConfig keys so
+// `fullLabConfig` stays a pure 16-parameter LabConfig while whole candidates carry policy).
+export const POLICY_GENE_BOUNDS: Record<string, [number, number]> = {
+  pol_mode: [0, 1], // 0 = explicit candidate cost weights, 1 = context cost-weight PolicyModel MLP
+  pz0: [-2.4, 2.4], pz1: [-2.4, 2.4], pz2: [-2.4, 2.4], pz3: [-2.4, 2.4],
+  pz4: [-2.4, 2.4], pz5: [-2.4, 2.4], pz6: [-2.4, 2.4], pz7: [-2.4, 2.4],
+  pz8: [-2.4, 2.4], pz9: [-2.4, 2.4], pz10: [-2.4, 2.4], pz11: [-2.4, 2.4],
+  pw0: [0.35, 2.8], pw1: [0.35, 2.8], pw2: [0.35, 2.8], pw3: [0.35, 2.8],
+  shield_min_cpa_m: [32, 95],
+  shield_hold_ms: [4000, 20000],
+  pol_replan_every: [1, 4],
+};
+export const POLICY_GENE_KEYS = Object.keys(POLICY_GENE_BOUNDS);
+export const POLICY_INT_KEYS = new Set(['pol_mode', 'pol_replan_every']);
+
+export function defaultPolicyGeneFields(): Record<string, number> {
+  const out: Record<string, number> = { pol_mode: 1, shield_min_cpa_m: 45, shield_hold_ms: 8000, pol_replan_every: 2 };
+  for (let k = 0; k < 12; k++) out[`pz${k}`] = 0;
+  for (let k = 0; k < 4; k++) out[`pw${k}`] = 1;
+  return out;
+}
+
+export function clampPolicyKey(k: string, v: number): number {
+  const [lo, hi] = POLICY_GENE_BOUNDS[k];
+  const c = Math.max(lo, Math.min(hi, Number.isFinite(v) ? v : lo));
+  return POLICY_INT_KEYS.has(k) ? Math.round(c) : Math.round(c * 1000) / 1000;
+}
+
+/** Build the `policy` block sent in reset JSON for the Rust WASM policy + shield bridge. */
+export function policyBlockFromGene(gene?: Partial<Gene> | null, overrides?: Partial<{ use_shield: boolean; enabled: boolean }>): Record<string, unknown> {
+  if (!gene || Object.keys(gene).length === 0) return { enabled: false };
+  const def = defaultPolicyGeneFields();
+  const mode = clampPolicyKey('pol_mode', Number(gene.pol_mode ?? def.pol_mode));
+  const z: number[] = [];
+  for (let k = 0; k < 12; k++) z.push(clampPolicyKey(`pz${k}`, Number(gene[`pz${k}`] ?? def[`pz${k}`])));
+  const cost_scale: number[] = [];
+  for (let k = 0; k < 4; k++) cost_scale.push(clampPolicyKey(`pw${k}`, Number(gene[`pw${k}`] ?? def[`pw${k}`])));
+  return {
+    enabled: overrides?.enabled ?? true,
+    mode,
+    z,
+    cost_scale,
+    use_shield: overrides?.use_shield ?? true, // Simplex shield locked ON for deployment
+    replan_every: clampPolicyKey('pol_replan_every', Number(gene.pol_replan_every ?? def.pol_replan_every)),
+    shield_min_cpa_m: clampPolicyKey('shield_min_cpa_m', Number(gene.shield_min_cpa_m ?? def.shield_min_cpa_m)),
+    shield_hold_ms: clampPolicyKey('shield_hold_ms', Number(gene.shield_hold_ms ?? def.shield_hold_ms)),
+  };
+}
+
 export function fullLabConfig(gene?: Partial<Gene>): Record<string, number | string> {
   const norm = normalizeGene(gene);
-  const cfg: Record<string, number | string> = { ...DEFAULT_LAB_CONFIG, ...norm };
+  const cfg: Record<string, number | string> = { ...DEFAULT_LAB_CONFIG };
+  for (const k of GENE_KEYS) cfg[k] = norm[k];
   cfg.max_rudder_deg = 35.0;
   cfg.max_rudder_rate_deg_s = 20.0;
   cfg.max_thrust_pct = 100.0;
@@ -82,6 +132,11 @@ export function normalizeGene(g?: Partial<Gene> | null): Gene {
     const raw = g && Number.isFinite(Number(g[k])) ? Number(g[k]) : Number(DEFAULT_LAB_CONFIG[k]);
     out[k] = clampGene(k, raw);
   }
+  const defP = defaultPolicyGeneFields();
+  for (const k of POLICY_GENE_KEYS) {
+    const raw = g && Number.isFinite(Number(g[k])) ? Number(g[k]) : defP[k];
+    out[k] = clampPolicyKey(k, raw);
+  }
   return out;
 }
 
@@ -101,6 +156,13 @@ export function mutateGene(parent: Gene, rng: RNG, scale: number): Gene {
     }
     child[k] = clampGene(k, v);
   }
+  for (const k of POLICY_GENE_KEYS) {
+    if (!rng.chance(k === 'pol_mode' ? 0.08 : 0.42)) continue;
+    const [lo, hi] = POLICY_GENE_BOUNDS[k];
+    const span = hi - lo;
+    const pScale = k.startsWith('pz') ? scale * 0.85 : scale;
+    child[k] = clampPolicyKey(k, Number(child[k]) + rng.gauss(1) * pScale * (k.startsWith('pz') ? 0.9 : span * 0.35));
+  }
   return child;
 }
 
@@ -109,6 +171,9 @@ export function crossoverGene(a: Gene, b: Gene, rng: RNG, scale: number): Gene {
   const na = normalizeGene(a), nb = normalizeGene(b);
   for (const k of GENE_KEYS) {
     c[k] = clampGene(k, Number(rng.chance(0.5) ? na[k] : nb[k]) + rng.gauss(0.35) * scale * (GENE_BOUNDS[k][1] - GENE_BOUNDS[k][0]));
+  }
+  for (const k of POLICY_GENE_KEYS) {
+    c[k] = clampPolicyKey(k, Number(rng.chance(0.5) ? na[k] : nb[k]) + rng.gauss(0.25) * scale * (POLICY_GENE_BOUNDS[k][1] - POLICY_GENE_BOUNDS[k][0]) * 0.3);
   }
   return c;
 }
@@ -119,6 +184,9 @@ export function deGene(champ: Gene, e1: Gene, e2: Gene, rng: RNG): Gene {
   const ne1 = normalizeGene(e1), ne2 = normalizeGene(e2);
   for (const k of GENE_KEYS) {
     c[k] = clampGene(k, Number(c[k]) + f * (Number(ne1[k]) - Number(ne2[k])));
+  }
+  for (const k of POLICY_GENE_KEYS) {
+    c[k] = clampPolicyKey(k, Number(c[k]) + f * (Number(ne1[k]) - Number(ne2[k])));
   }
   return c;
 }

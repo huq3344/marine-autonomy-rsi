@@ -11,7 +11,7 @@ import { BENCHMARK_SCENARIOS } from './usv_sim/scenarios.ts';
 import { FAMILIES, generateScenario, mutateScenario, RNG, makeFault, ALL_FAULTS, type Spec } from './rsi/scenario_gen.ts';
 import { WasmBridge, runEpisode, emptyAcc, pushAcc, accSummary, type RunAcc, type RunSummary } from './rsi/evaluator.ts';
 import {
-  GENE_BOUNDS, DEFAULT_LAB_CONFIG, fullLabConfig, geneDist, normalizeGene,
+  GENE_BOUNDS, DEFAULT_LAB_CONFIG, fullLabConfig, geneDist, policyBlockFromGene, normalizeGene,
   baseGene, mutateGene, crossoverGene, deGene, type Gene,
 } from './rsi/genes.ts';
 import {
@@ -100,7 +100,7 @@ interface Meta {
 }
 
 function initialMeta(): Meta {
-  const champion = { ...SEED_CHAMPION_GENE };
+  const champion = normalizeGene(SEED_CHAMPION_GENE);
   return {
     initialized: true,
     running: false,
@@ -113,7 +113,7 @@ function initialMeta(): Meta {
     famWeights: FAMILIES.map(() => 1),
     elites: [{ gene: { ...champion }, reward: 0, gen: 0 }],
     cfg: { pop: 8, trainN: 24, valN: 200, sliceEpisodes: 6, usv30Monitor: true },
-    protocolVersion: 2,
+    protocolVersion: 3,
     blindStage: 'incumbent', blindCands: [], blindBi: 0, blindIncPer: [],
     blindPrePer: [], blindFinalIdx: [], blindFinalPer: [],
     blindResultsFinal: [], blindPassed: [], lastBlindGate: null,
@@ -179,22 +179,25 @@ export class RsiTrainer {
     const merged: Meta = { ...base, ...m, cfg: { ...base.cfg, ...(m.cfg ?? {}) } };
     merged.champion = normalizeGene(merged.champion);
     merged.pop = Array.isArray(merged.pop) ? merged.pop.map(normalizeGene) : [];
-    // Protocol v1 -> v2 migration: restart the in-progress generation cleanly on sealed fixed blind benchmark
-    if (m.protocolVersion !== 2) {
-      merged.protocolVersion = 2;
+    for (const ak of ['tStats', 'c0HardIdx', 'top2', 'valDraw', 'valLabels', 'valGenes', 'valResults', 'history', 'lessons', 'blindCands', 'blindIncPer', 'blindPrePer', 'blindFinalIdx', 'blindFinalPer', 'blindResultsFinal', 'blindPassed', 'usvQueue', 'usvResults', 'elites', 'usvCurFailIdx'] as const) {
+      if (!Array.isArray((merged as any)[ak])) (merged as any)[ak] = Array.isArray((base as any)[ak]) ? [...(base as any)[ak]] : [];
+    }
+    // Protocol migration: restart in-progress generation cleanly whenever evaluation regime changes
+    if (m.protocolVersion !== 3) {
+      merged.protocolVersion = 3;
       merged.cfg = { ...merged.cfg, pop: 8, trainN: 24, valN: 200 };
       merged.phase = 'prepare';
       merged.ci = 0; merged.si = 0; merged.vi = 0;
       merged.tStats = []; merged.tAcc = emptyAcc();
+      // Champion cache must be re-measured under the new policy+shield bridge for exact pairing
       merged.champBlind = null; merged.champUsv = null;
-      if (!Array.isArray(merged.lessons) || merged.lessons[0]?.tag !== 'protocol-v2') {
-        merged.lessons = [{
-          id: `pv2-${Date.now()}`, gen: merged.generation, ts: new Date().toISOString(), kind: 'system',
-          title: '训练协议升级为 v2：固定 200 局密封盲测集 + 统计显著晋升 + USV-30 硬门槛',
-          text: '取消每代随机换题的 30 局验证与 +0.5 分噪声晋升；改为固定密封盲测集（现任冠军结果缓存复用），配对 bootstrap 95% CI 下界>0 或净增到港≥3 且族安全零退化方可进入 USV-30 核验；USV-30 safety/strict/末航点到港必须不下降。种群扩至 8，新增 safe_radius_m / cpa_horizon_s / thrust_base_pct 三个可调基因（共 16 个），训练池混入 USV-30 末航点失败场景专项强化。',
-          tag: 'protocol-v2',
-        }, ...(merged.lessons ?? [])].slice(0, 160);
-      }
+      const restLessons = Array.isArray(merged.lessons) ? merged.lessons.filter((l) => l.tag !== 'protocol-v3') : [];
+      merged.lessons = [{
+        id: `pv3-${Date.now()}`, gen: merged.generation, ts: new Date().toISOString(), kind: 'system',
+        title: '协议升级 v3（第二步）：演化策略代价权重 + PolicyModel + SimplexShield 安全盾闭环',
+        text: '候选不再只调 16 个 LabConfig 标量，而是同时演化「候选代价分量权重（j_clear/j_track/j_prog/j_smooth）+ PolicyModel 上下文代价权重网络（12 维上下文→8 隐藏→4 权重调整量，固定 12 维子空间 ES 编码）+ SimplexShield 参数（shield_min_cpa_m / shield_hold_ms）」，并锁定 SimplexShield 全程开启兜底（AH 学习提案不安全时硬切回 v6 基线 BC）。候选包含末航点末端速度包络缩放与方位直导候选，避免绕终点打转。v2→v3 迁移清空旧基线缓存，现任冠军在相同新控制器+安全盾桥接下重测固定盲测与 USV-30 后再配对晋升。',
+        tag: 'protocol-v3',
+      }, ...restLessons].slice(0, 160);
     }
     return merged;
   }
@@ -265,7 +268,7 @@ export class RsiTrainer {
         m.lastError = null;
       } catch (e: any) {
         m.consecutiveErrors++;
-        m.lastError = String(e?.message ?? e);
+        m.lastError = String(e?.stack ?? e?.message ?? e).slice(0, 900);
         if (m.consecutiveErrors >= 12) {
           m.running = false;
           m.runningSinceMs = null;
@@ -815,8 +818,10 @@ export class RsiTrainer {
         last_generation_promoted: m.lastGenPromoted,
         gene: m.champion,
         config: fullCfg,
+        policy: policyBlockFromGene(m.champion),
+        policy_summary: policySummary(m.champion),
         baseline_v6_gene: baseGene(),
-        promotion_protocol: 'v2_fixed_blind_paired_bootstrap_usv30_gate',
+        promotion_protocol: 'v3_policy_cost_es_simplex_shield_fixed_blind_bootstrap_usv30_gate',
         validation_last_draw: m.valResults.map((v) => ({ label: v.label, summary: { ...v.s, families: undefined } })),
         last_blind_gate: m.lastBlindGate,
         usv30_monitor_last: m.usv30Last,
@@ -920,6 +925,7 @@ export class RsiTrainer {
       seed_champion: { ...SEED_CHAMPION_GENE },
       usv30_last: meta.usv30Last,
       protocol_version: meta.protocolVersion,
+      policy_summary: policySummary(meta.champion),
       blind_size: meta.cfg.valN,
       champ_blind_valScore: meta.champBlind?.s?.valScore ?? null,
       last_blind_gate: meta.lastBlindGate,
@@ -1088,7 +1094,24 @@ function emptySummary30(): RunSummary {
 }
 
 function geneKeyOf(g: Gene): string {
-  return JSON.stringify(fullLabConfig(g));
+  return JSON.stringify({ cfg: fullLabConfig(g), policy: policyBlockFromGene(g) });
+}
+
+function policySummary(g: Gene) {
+  const p = policyBlockFromGene(g) as any;
+  return {
+    controller_stack: 'PolicyCostES + SimplexShield (BC fallback = Rust v6 LabBrain)',
+    mode: p.mode === 0 ? 'explicit_cost_weights' : 'PolicyModel_Weight_MLP',
+    cost_scale: p.cost_scale,
+    shield_min_cpa_m: p.shield_min_cpa_m,
+    shield_hold_ms: p.shield_hold_ms,
+    replan_every: p.replan_every,
+    use_shield: p.use_shield,
+    es_z_l2: Number(Math.hypot(...(p.z as number[])).toFixed(3)),
+    lab_gene_count: 16,
+    policy_gene_count: 20,
+    total_evolved_params: 36,
+  };
 }
 
 export function summarizeSpecForUi(sc: any) {

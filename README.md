@@ -101,3 +101,11 @@ npx wrangler pages deploy pages --project-name=marine-autonomy-rsi --branch=main
   node scripts/build_supervisor.mjs          # 构建 3D 监督台到 dist-supervisor/ 并拷贝至 pages/supervisor/
   node scripts/verify_live_supervisor.mjs    # Playwright 验证线上 WS、3D 渲染、随机切局与冠军基因一致性
   ```
+
+## 第二步（已上线，协议 v3）：策略代价学习 + SimplexShield 安全盾
+
+- **WASM 桥扩展（`wasm/src/lib.rs`，不修改 `marine-autonomy` 与 USV 任何源码）**：在 `reset` 携带 `policy` 块时启用 `ShieldedBrain` 与 `PolicyModel`：
+  - `mode = 0`：显式候选代价权重 `cost_scale[4]` 乘在 Rust `weight_components`（`j_clear / j_track / j_prog / j_smooth`）上搜索；
+  - `mode = 1`：Rust `PolicyModel::Weight` 上下文代价网络（12 维上下文 → 8 隐藏 → 4 权重调整量 `u ∈ [-1,1]`），与全局 `cost_scale` 联合作用；MLP 权重以固定 12 维正交子空间 `flat = base + B·z` 编码（子空间坐标 `pz0..pz11` 直接参与基因变异/交叉/差分演化），适配小种群 ES。
+- **SimplexShield 安全兜底**：`use_shield = true` 在进化候选中锁定开启。每拍运行 v6 基线 `BC`、策略提案 `AH`（按 `pol_replan_every` 重规划摊薄开销）与 ODD/RTA 检查；`AH` 不安全、越界、违反转向限制或超时立即硬切回 `BC`，经 `SafetyController` 限幅后输出 `rudder_deg / thrust_pct`。
+- **末端到港候选修正**：候选速度参考终航点距离与基线 loiter 速度包络缩放，并补充目标航点方位直导候选，消除纯模板满速绕终点打转；3D 监督台与主页实时展示策略模式、代价权重乘子、安全盾干预次数与接管状态。

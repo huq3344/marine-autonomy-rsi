@@ -17,7 +17,7 @@ import { createInitialSimState, stepHydrodynamics, DEFAULT_DT_S } from './usv_si
 import { SensorSuite, extractActuatorFaults, getActiveFaults } from './usv_sim/sensors.ts';
 import { nedToWgs84, DEG2RAD, RAD2DEG, computeCpaTcpa, pointInPolygon } from './usv_sim/coords.ts';
 import { FAMILIES, generateScenario, mutateScenario, makeFault, ALL_FAULTS, RNG, type Spec } from './rsi/scenario_gen.ts';
-import { fullLabConfig, baseGene, type Gene } from './rsi/genes.ts';
+import { fullLabConfig, policyBlockFromGene, baseGene, type Gene } from './rsi/genes.ts';
 import { SEED_CHAMPION_GENE } from './rsi/seed_champion.ts';
 import { WasmBridge } from './rsi/evaluator.ts';
 
@@ -228,6 +228,7 @@ export class Live3D {
       })),
       cruise_speed_ms: sc.target_speed_ms,
       config: appliedConfig,
+      policy: policyBlockFromGene(appliedGene),
     });
 
     this.spec = sc;

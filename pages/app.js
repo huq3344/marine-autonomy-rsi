@@ -117,6 +117,15 @@
       $('ghCommitSpan').textContent = ` · GitHub 状态：${s.last_github.error}`;
     }
 
+    if ($('policyBox')) {
+      const ps = s.policy_summary || {};
+      const cw = (ps.cost_scale || []).map((x) => Number(x).toFixed(3)).join(' / ');
+      const lastGate = s.last_blind_gate;
+      const gateTxt = lastGate && Array.isArray(lastGate.candidates) && lastGate.candidates.length
+        ? `上代盲测门控：${lastGate.candidates.map((c) => `${c.label}:${c.pre_pass ? '预筛过' : '淘汰'}${c.usv_gate ? (c.usv_gate.ok ? '/USV过' : '/USV拒') : ''}`).join('，')}`
+        : (s.champ_blind_valScore != null ? `现任盲测 valScore ${s.champ_blind_valScore}` : '');
+      $('policyBox').innerHTML = `<b style="color:#67e8f9">学习策略 + SimplexShield 安全盾（Simplex 硬保护强制开启）</b> · 模式：<b>${esc(ps.mode || '-')}</b> · 代价权重乘子 [clear/track/prog/smooth] = <code>${cw}</code> · 安全盾最小 CPA <code>${ps.shield_min_cpa_m ?? '-'}</code> m · 保持驻留 <code>${ps.shield_hold_ms ?? '-'}</code> ms · 重规划间隔 <code>${ps.replan_every ?? '-'}</code> 拍 · 子空间 z 范数 <code>${ps.es_z_l2 ?? '-'}</code> · 搜索维度共 <b>${ps.total_evolved_params ?? 36}</b> 维（16 LabConfig + 20 策略/安全盾）${gateTxt ? '<br/>' + esc(gateTxt) : ''}`;
+    }
     renderGenes(s.champion, s.baseline);
     renderCurves(s.history || []);
     renderFamilies(s);
