@@ -70,7 +70,8 @@ export class Live3D {
   private sim: any = null;
   private manualFaults: string[] = [];
   private paused = false;
-  private speedMult = 1.0;
+  private speedMult = 2.0;
+  private speedExplicitlySet = false;
   private autoCycle = true;            // auto-advance to NEW AI scenarios (default ON)
   private mode: 'ai_random' | 'usv30' = 'ai_random'; // default never loops 30
   private familyFilter = 'random';
@@ -107,7 +108,8 @@ export class Live3D {
       const saved = await this.ctx.storage.get('live3dState');
       if (saved) {
         this.manualFaults = saved.manualFaults ?? [];
-        this.speedMult = saved.speedMult ?? 1;
+        this.speedExplicitlySet = !!saved.speedExplicitlySet;
+        this.speedMult = this.speedExplicitlySet ? (saved.speedMult ?? 1) : 2;
         this.autoCycle = saved.autoCycle ?? true;
         this.mode = saved.mode === 'usv30' ? 'usv30' : 'ai_random';
         this.familyFilter = saved.familyFilter ?? 'random';
@@ -130,7 +132,7 @@ export class Live3D {
   private async persistControl(): Promise<void> {
     try {
       await this.ctx.storage.put('live3dState', {
-        manualFaults: this.manualFaults, speedMult: this.speedMult,
+        manualFaults: this.manualFaults, speedMult: this.speedMult, speedExplicitlySet: this.speedExplicitlySet,
         autoCycle: this.autoCycle, mode: this.mode,
         familyFilter: this.familyFilter, faultFilter: this.faultFilter, intensity: this.intensity,
         resultsLog: this.resultsLog.slice(0, 30), sessionStats: this.sessionStats,
@@ -640,6 +642,7 @@ export class Live3D {
         if (this.sim) this.sim.lastRealMs = Date.now();
         break;
       case 'set_speed':
+        this.speedExplicitlySet = true;
         this.speedMult = Math.max(0.25, Math.min(16, Number(msg.value) || 1));
         void this.persistControl();
         break;
@@ -669,6 +672,7 @@ export class Live3D {
       const [client, server] = [pair[0], pair[1]];
       server.accept();
       this.clients.add(server);
+      if (!this.speedExplicitlySet) this.speedMult = 2;
       server.addEventListener('message', (ev: MessageEvent) => {
         try { this.handleControl(JSON.parse(String(ev.data))); } catch { /* ignore */ }
       });

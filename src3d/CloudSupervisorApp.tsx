@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Twin3DView } from '@usv/components/Twin3DView';
+import { Twin3DSpeedView as Twin3DView } from './Twin3DSpeedView';
 import { NauticalChartCanvas } from '@usv/components/NauticalChartCanvas';
 
 import type {
@@ -407,7 +407,7 @@ export function CloudSupervisorApp() {
                       isRunning={!(meta?.paused ?? false)}
                       onToggleRun={() => send({ type: 'toggle_pause' })}
                       onReset={() => send({ type: 'reset' })}
-                      speedMult={meta?.speed_mult ?? 1}
+                      speedMult={meta?.speed_mult ?? 2}
                       onChangeSpeed={(sp) => send({ type: 'set_speed', value: sp })}
                       manualFaults={meta?.manual_faults ?? []}
                       onToggleFault={toggleFault}
@@ -420,7 +420,8 @@ export function CloudSupervisorApp() {
                       onStepStarboard20={() => send({ type: 'toggle_mock_rudder' })}
                       mockRudderHold={meta?.mock_rudder_hold ?? false}
                       initialPreset={initialPreset}
-                      initialCamera="orbit"
+                      initialCamera="chase"
+                      targetSpeedMs={rust?.desired_speed_ms}
                     />
                   ) : (
                     <div className="flex-1 flex items-center justify-center text-slate-400 text-sm">
