@@ -1,10 +1,15 @@
 {
-  "updated_at": "2026-12-27T14:11:02Z",
-  "source": "initial-seed-from-local-7gen-rsi",
-  "architecture": "Cloudflare Workers WASM (marine-autonomy handle_message_state NDJSON in-memory bridge) + Durable Object RsiTrainer (Alarm slices) + USV Sim Lab RK4/SensorSuite",
-  "generation": 1,
-  "gen_completed": 0,
-  "last_local_champion_gen": 7,
+  "updated_at": "2026-12-27T14:29:08.046Z",
+  "source": "cloudflare-durable-object-rsi",
+  "architecture": "USV Sim Lab native RK4 (50Hz) + SensorSuite (TS) × marine-autonomy WASM (NDJSON in-memory bridge, TCP-equivalent)",
+  "anti_cheat": "Decision layer consumes SensorObservation-derived fields only; truth used solely for metrics and NED/WGS84 conversion.",
+  "generation": 3,
+  "gen_completed": 2,
+  "total_episodes": 510,
+  "sim_hours": 18.57,
+  "mut_scale": 0.1708,
+  "hard_archive_size": 34,
+  "last_generation_promoted": false,
   "gene": {
     "profile": "baseline",
     "xte_lead_m": 83.18,
@@ -46,7 +51,24 @@
     "loiter_gain": 0.124,
     "final_direct_bearing_m": 78.368
   },
-  "usv30_seed_reference": {
+  "baseline_v6_gene": {
+    "profile": "baseline",
+    "xte_lead_m": 90,
+    "xte_max_corr_deg": 25,
+    "rule_side_penalty": 35,
+    "heading_kp": 1.75,
+    "thrust_kp": 35,
+    "nogo_guard_m": 25,
+    "clearance_pref_m": 62,
+    "wp_capture_m": 26,
+    "wp_pass_margin_m": 10,
+    "loiter_enter_m": 50,
+    "loiter_min_spd_m": 16,
+    "loiter_gain": 0.14,
+    "final_direct_bearing_m": 0
+  },
+  "validation_last_draw": [],
+  "usv30_monitor_last": {
     "n": 30,
     "safety_pass": 30,
     "strict_all": 30,
@@ -56,6 +78,7 @@
     "collisions_episodes": 0,
     "fence_episodes": 0,
     "mean_max_xte_m": 40,
+    "mean_min_range_m": 311.8,
     "mean_reward": 153.74,
     "valScore": 194,
     "families": {
@@ -66,8 +89,7 @@
         "goal": 3,
         "strict_goal": 3,
         "col": 0,
-        "fence": 0,
-        "mean_reward": 149.85
+        "fence": 0
       },
       "colregs": {
         "n": 10,
@@ -76,8 +98,7 @@
         "goal": 9,
         "strict_goal": 9,
         "col": 0,
-        "fence": 0,
-        "mean_reward": 159.07
+        "fence": 0
       },
       "navigation": {
         "n": 2,
@@ -86,8 +107,7 @@
         "goal": 2,
         "strict_goal": 2,
         "col": 0,
-        "fence": 0,
-        "mean_reward": 159.05
+        "fence": 0
       },
       "fault": {
         "n": 3,
@@ -96,8 +116,7 @@
         "goal": 1,
         "strict_goal": 1,
         "col": 0,
-        "fence": 0,
-        "mean_reward": 135.21
+        "fence": 0
       },
       "accident": {
         "n": 12,
@@ -106,9 +125,12 @@
         "goal": 9,
         "strict_goal": 9,
         "col": 0,
-        "fence": 0,
-        "mean_reward": 154
+        "fence": 0
       }
+    },
+    "fail_codes": {
+      "goal": 6
     }
-  }
+  },
+  "last_sync_reason": "manual-sync"
 }
