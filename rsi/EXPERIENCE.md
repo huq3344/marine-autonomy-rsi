@@ -1,7 +1,7 @@
 # Rust marine-autonomy × USV Sim Lab 云端 RSI 训练经验总结
 
-> 自动维护于 Cloudflare Durable Objects 持续自迭代闭环。更新时间：2026-12-27T14:19:16.153Z
-> 当前完成代数：**第 0 代**；累计仿真评测：**0 局**（物理仿真时长约 **0.0 小时**）。
+> 自动维护于 Cloudflare Durable Objects 持续自迭代闭环。更新时间：2026-12-27T14:27:16.766Z
+> 当前完成代数：**第 1 代**；累计仿真评测：**420 局**（物理仿真时长约 **15.3 小时**）。
 > 在线仓库：https://github.com/huq3344/marine-autonomy-rsi（每次晋升或手动同步自动原子提交）。
 
 ## 当前冠军参数（13 个有效 LabConfig 基因）
@@ -22,6 +22,9 @@
 | `loiter_gain` | 末段减速增益 | 0.124 |
 | `final_direct_bearing_m` | 末点直指方位半径 | 78.368 |
 
+## 最新外部监控（USV-30 原始基准，不参与训练选择）
+- safety_pass: **30/30**，strict_all: **30/30**，strict_goal: **24/30**，末航点到达: **24/30**，碰撞局数: **0**，越界局数: **0**。
+
 ## 方法论与反过拟合纪律
 
 - **决策内核同源**：Rust `marine-autonomy` 编译为 `wasm32-unknown-unknown`（零外部依赖、纯 `std`），在 Worker/DO 内调用与 TCP 服务完全相同的 `handle_message_state` NDJSON 接口（本机已做 302 条报文逐字节一致验证）。
@@ -31,4 +34,14 @@
 - **持续自适应**：晋升收缩扰动尺度、连续拒绝放大扰动尺度、短板场景族课程加权、硬例档案对抗变异。
 
 ## 历代自动经验记录（最新在前）
+
+### 第 1 代保留原冠军：验证集未过安全晋升门控（连续保留 1 次）
+
+- 时间：`2026-12-27T14:24:24.738Z` ｜ 类型：`retain` ｜ 标签：`retain`
+- 验证集原冠军基准 valScore 为 197.167，锦标赛最强挑战者训练分 bestChallengerTrain 为 186.167（valScore）。但晋级需在独立验证集同时满足 safety_pass 不下降、碰撞/越界局数不增加、strict_all 降幅不超过容差、且 valScore 高出 >0.5。 本轮最强挑战者验证集表现为 safety 30/30、strict 28、strict_goal 27、valScore 197.167（碰撞 0 局、越界 0 局），未满足全部晋升条件。 经验：训练批次的表观优势可能是对当前抽样批次的过拟合，维持泛化更稳健的原冠军（mutScale 保持 0.140）。 当前硬例档案 9 例，课程权重向短板场景族倾斜。
+
+### 手动 AI 注入 3 个场景（族：R8_fog_high_sea，模式：adversarial，强制附加故障：gnss_spoof，强度 0.60）
+
+- 时间：`2026-12-27T14:19:25.045Z` ｜ 类型：`inject` ｜ 标签：`inject`
+- 已加入待训练注入队列（当前队列 3 例，下代训练批次自动混入最多 25% 槽位并参与硬例档案演化）。场景 ID：inj-R8_fog_high_sea-23060644, inj-R8_fog_high_sea-51176325, inj-R8_fog_high_sea-45522262。
 
