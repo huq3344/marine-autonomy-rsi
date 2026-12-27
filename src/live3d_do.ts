@@ -20,6 +20,7 @@ import { FAMILIES, generateScenario, mutateScenario, makeFault, ALL_FAULTS, RNG,
 import { fullLabConfig, policyBlockFromGene, baseGene, type Gene } from './rsi/genes.ts';
 import { SEED_CHAMPION_GENE } from './rsi/seed_champion.ts';
 import { WasmBridge } from './rsi/evaluator.ts';
+import { RawPlotGenerator, DEFAULT_PERCEPTION } from './rsi/raw_perception.ts';
 
 const MANUAL_FAULT_META: Record<string, { label: string; value?: number }> = {
   gnss_loss: { label: 'GNSS 丢失' },
@@ -78,6 +79,7 @@ export class Live3D {
   private faultFilter = 'none';
   private intensity = 0.55;
   private useLatestChampion = true;
+  private perceptionMode: 'off' | 'raw_plots' | 'nmea' = 'raw_plots';
 
   private championGene: Gene = { ...SEED_CHAMPION_GENE };
   private famWeights: number[] = FAMILIES.map(() => 1);
@@ -115,6 +117,7 @@ export class Live3D {
         this.familyFilter = saved.familyFilter ?? 'random';
         this.faultFilter = saved.faultFilter ?? 'none';
         this.intensity = saved.intensity ?? 0.55;
+        this.perceptionMode = saved.perceptionMode === 'off' || saved.perceptionMode === 'nmea' ? saved.perceptionMode : 'raw_plots';
         this.resultsLog = (saved.resultsLog ?? []).slice(0, 30);
         this.sessionStats = saved.sessionStats ?? this.sessionStats;
         this.recentSpecs = saved.recentSpecs ?? [];
@@ -135,6 +138,7 @@ export class Live3D {
         manualFaults: this.manualFaults, speedMult: this.speedMult, speedExplicitlySet: this.speedExplicitlySet,
         autoCycle: this.autoCycle, mode: this.mode,
         familyFilter: this.familyFilter, faultFilter: this.faultFilter, intensity: this.intensity,
+        perceptionMode: this.perceptionMode,
         resultsLog: this.resultsLog.slice(0, 30), sessionStats: this.sessionStats,
         recentSpecs: this.recentSpecs.slice(0, 20), currentSpec: this.spec,
       });
@@ -229,6 +233,9 @@ export class Live3D {
       cruise_speed_ms: sc.target_speed_ms,
       config: appliedConfig,
       policy: policyBlockFromGene(appliedGene),
+      ...(this.perceptionMode !== 'off'
+        ? { perception: { mode: this.perceptionMode, gate_m: DEFAULT_PERCEPTION.gate_m, max_age_ms: DEFAULT_PERCEPTION.max_age_ms, vel_window_ms: DEFAULT_PERCEPTION.vel_window_ms } }
+        : {}),
     });
 
     this.spec = sc;
@@ -246,6 +253,8 @@ export class Live3D {
       }),
       targets: cloneTargets(sc),
       sensors, obs: null as any,
+      percGen: this.perceptionMode !== 'off' ? new RawPlotGenerator(2026 + sc.id.length * 17 + 7919, { ...DEFAULT_PERCEPTION, mode: this.perceptionMode }, br) : null,
+      percMode: this.perceptionMode,
       lastResp: {
         desired_heading_deg: (sc.ownship_init.heading_rad * RAD2DEG) % 360, desired_speed_ms: sc.target_speed_ms,
         rudder_deg: 0, thrust_pct: 50, behavior: 'v3_pure_los_crab', l4_state: 'CRUISE', rule: null,
@@ -350,6 +359,17 @@ export class Live3D {
     };
 
     const scenarioCatalog = [this.spec, ...this.recentSpecs.filter((s) => s.id !== this.spec?.id)].filter(Boolean).slice(0, 21).map(briefSpec);
+    const fusedTracks = (Array.isArray(lastResp.perc_fused) ? lastResp.perc_fused : []).map((t: any, i: number) => {
+      const lat0 = sc.origin.lat_deg, lon0 = sc.origin.lon_deg;
+      const north = (Number(t.lat ?? lat0) - lat0) * 111320;
+      const east = (Number(t.lon ?? lon0) - lon0) * 111320 * Math.cos(lat0 * DEG2RAD);
+      const hdg = Number(t.cog_deg ?? 0) * DEG2RAD;
+      return {
+        id: `fused-${i}-${t.mmsi || ''}`, north_m: north, east_m: east,
+        speed_ms: Number(t.sog_ms ?? 0), heading_rad: hdg,
+        source: t.source ?? 'radar', mmsi: t.mmsi ?? 0,
+      };
+    });
 
     return {
       chart: {
@@ -397,6 +417,13 @@ export class Live3D {
         mode: this.mode, family_filter: this.familyFilter, fault_filter: this.faultFilter, intensity: this.intensity,
         use_latest_champion: this.useLatestChampion,
         applied_gene: this.sim.appliedGene,
+        perception: {
+          mode: this.sim.percMode ?? 'off',
+          fused_count: lastResp.perc_tracks ?? fusedTracks.length,
+          raw_count: lastResp.perc_raw ?? 0,
+          bad_sentences: lastResp.perc_sentences_bad ?? 0,
+          fused_tracks: fusedTracks.slice(0, 24),
+        },
         champion_gene: this.championGene,
         rsi_gen_completed: this.rsiGenCompleted,
         rsi_updated_at: this.rsiUpdatedAt,
@@ -533,7 +560,7 @@ export class Live3D {
               confidence: trk.source === 'radar' ? 0.72 : 0.95,
             };
           });
-          const resp = br.request({
+          const stepReq: Record<string, unknown> = {
             type: 'step',
             ts_ms: Math.round(obs.sim_time_s * 1000),
             dt_s: 0.1,
@@ -550,7 +577,13 @@ export class Live3D {
               gnss_valid: obs.gnss_valid,
             },
             observations,
-          });
+          };
+          if (this.sim.percGen) {
+            const pp = this.sim.percGen.sample(this.sim.state, this.sim.targets, this.spec, obs, 0.1, br);
+            if (this.sim.percMode === 'nmea') stepReq.io_lines = pp.ioLines;
+            else stepReq.raw_plots = pp.rawPlots;
+          }
+          const resp = br.request(stepReq);
           if (resp.ok) this.sim.lastResp = resp;
         }
 
@@ -621,7 +654,12 @@ export class Live3D {
         if (typeof msg.intensity === 'number') this.intensity = Math.max(0, Math.min(1, msg.intensity));
         if (typeof msg.useLatestChampion === 'boolean') this.useLatestChampion = msg.useLatestChampion;
         if (typeof msg.autoCycle === 'boolean') this.autoCycle = msg.autoCycle;
+        let percChanged = false;
+        if (msg.perceptionMode === 'off' || msg.perceptionMode === 'raw_plots' || msg.perceptionMode === 'nmea') {
+          if (msg.perceptionMode !== this.perceptionMode) { this.perceptionMode = msg.perceptionMode; percChanged = true; }
+        }
         void this.persistControl();
+        if (percChanged && this.spec) { void this.loadScenario(this.spec, false); break; }
         this.broadcastFrame();
         break;
       case 'apply_latest_champion':
@@ -709,7 +747,7 @@ export class Live3D {
       await this.boot();
       return Response.json({
         ok: true, viewers: this.clients.size, scenario_id: this.spec?.id, scenario_name: this.spec?.name,
-        mode: this.mode, auto_cycle: this.autoCycle, rsi_gen_completed: this.rsiGenCompleted,
+        mode: this.mode, auto_cycle: this.autoCycle, rsi_gen_completed: this.rsiGenCompleted, perception_mode: this.perceptionMode,
         champion_gene: this.championGene, session_stats: this.sessionStats, results: this.resultsLog.slice(0, 20),
       });
     }

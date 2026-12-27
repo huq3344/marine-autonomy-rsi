@@ -84,6 +84,7 @@ struct PercBridge {
   vel_window_ms: u64,
   last_fused_count: usize,
   last_raw_count: usize,
+  last_fused_json: String,
 }
 
 impl PercBridge {
@@ -93,6 +94,7 @@ impl PercBridge {
       origin: GeoPoint { lat: 30.0, lon: 120.0 },
       pos_hist: HashMap::new(), fish_map: HashMap::new(),
       vel_window_ms: 10_000, last_fused_count: 0, last_raw_count: 0,
+      last_fused_json: "[]".to_string(),
     }
   }
 }
@@ -232,6 +234,7 @@ fn configure_perception(cfg: Option<&Json>, req: &Json) {
       pc.fish_map.clear();
       pc.last_fused_count = 0;
       pc.last_raw_count = 0;
+      pc.last_fused_json = "[]".to_string();
       let o = req.get("origin");
       let lat = o.and_then(|v| v.idx(0).or_else(|| v.get("lat"))).and_then(|x| x.as_f64()).unwrap_or(30.0);
       let lon = o.and_then(|v| v.idx(1).or_else(|| v.get("lon"))).and_then(|x| x.as_f64()).unwrap_or(120.0);
@@ -360,6 +363,8 @@ fn run_perception(req: &Json, ts_ms: u64) -> (String, Option<String>) {
   }
   perc().last_fused_count = items.len();
   perc().last_raw_count = n_raw;
+  let fused_arr = format!("[{}]", items.join(","));
+  perc().last_fused_json = fused_arr;
 
   let own_json = if mode == 2 {
     Some(format!(
@@ -630,6 +635,14 @@ fn handle_tool_request(req: &Json, msg_type: &str) -> Option<String> {
       let hex: String = d.iter().map(|b| format!("{:02X}", b)).collect();
       Some(format!("{{\"ok\":true,\"line\":{}}}", json_str(&format!("{:08X}#{}", can_id, hex))))
     }
+    "encode_actuator_cmd" => {
+      let rud = req.num_or("rudder_deg", 0.0).clamp(-45.0, 45.0);
+      let thr = req.num_or("thrust_pct", 50.0).clamp(0.0, 100.0);
+      let failsafe = if req.bool_or("failsafe", false) { "1" } else { "0" };
+      let seq_s = format!("{}", req.num_or("seq", 0.0) as u64);
+      let s = build_sentence("PM", "ACT", &[&format!("{:.5}", rud), &format!("{:.4}", thr), failsafe, &seq_s]);
+      Some(format!("{{\"ok\":true,\"act\":{}}}", json_str(&s)))
+    }
     _ => None,
   }
 }
@@ -661,9 +674,10 @@ fn dispatch_line(input: &str) -> String {
         if let Some(r) = &cur_req {
           let mut out = step_policy(r, &cur_input);
           if perc().mode != 0 {
+            let fj = perc().last_fused_json.clone();
             out = append_json_fields(&out, &format!(
-              "\"perc_tracks\":{},\"perc_raw\":{},\"perc_mode\":{},\"perc_sentences_bad\":{}",
-              perc().last_fused_count, perc().last_raw_count, perc().mode, perc().feed.sentences_bad
+              "\"perc_tracks\":{},\"perc_raw\":{},\"perc_mode\":{},\"perc_sentences_bad\":{},\"perc_fused\":{}",
+              perc().last_fused_count, perc().last_raw_count, perc().mode, perc().feed.sentences_bad, fj
             ));
           }
           return out;
@@ -671,9 +685,10 @@ fn dispatch_line(input: &str) -> String {
       }
       let mut out = handle_message_state(state(), &cur_input);
       if perc().mode != 0 {
+        let fj = perc().last_fused_json.clone();
         out = append_json_fields(&out, &format!(
-          "\"perc_tracks\":{},\"perc_raw\":{},\"perc_mode\":{},\"perc_sentences_bad\":{}",
-          perc().last_fused_count, perc().last_raw_count, perc().mode, perc().feed.sentences_bad
+          "\"perc_tracks\":{},\"perc_raw\":{},\"perc_mode\":{},\"perc_sentences_bad\":{},\"perc_fused\":{}",
+          perc().last_fused_count, perc().last_raw_count, perc().mode, perc().feed.sentences_bad, fj
         ));
       }
       out

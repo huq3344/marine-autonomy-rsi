@@ -137,7 +137,7 @@ export function renderExperienceMd(lessons: Lesson[], stateSummary: {
   lines.push(`> 在线仓库：${stateSummary.githubRepo ?? 'huq3344/marine-autonomy-rsi'}（每次晋升或手动同步自动原子提交）。`);
   lines.push('');
   const modeTxt = Number(stateSummary.championGene.pol_mode ?? 1) === 0 ? '显式代价权重' : 'PolicyModel 代价权重网络';
-  lines.push('## 当前冠军 LabConfig 参数（16 个 LabConfig 基因，协议 v3：策略代价 ES + SimplexShield 安全盾）');
+  lines.push('## 当前冠军 LabConfig 参数（协议 v4：原始点迹 TrackManager 融合 + 策略代价 ES + SimplexShield 安全盾）');
   lines.push('');
   lines.push('| 参数 | 中文含义 | 当前值 |');
   lines.push('| --- | --- | --- |');
@@ -146,7 +146,7 @@ export function renderExperienceMd(lessons: Lesson[], stateSummary: {
   }
   lines.push('');
   lines.push(`### 学习策略与安全盾（pol_mode: ${modeTxt}，SimplexShield 硬保护开启）`);
-  lines.push(`- 代价权重乘子 [j_clear, j_track, j_prog, j_smooth]：\`[0,1,2,3].map(i => stateSummary.championGene['pw'+i] ?? 1).join(', ')\``);
+  lines.push(`- 代价权重乘子 [j_clear, j_track, j_prog, j_smooth]：\`${[0, 1, 2, 3].map((i) => Number(stateSummary.championGene['pw' + i] ?? 1)).join(', ')}\``);
   lines.push(`- 策略子空间坐标 z L2 范数：${Math.hypot(...Array.from({ length: 12 }, (_, i) => Number(stateSummary.championGene['pz' + i] ?? 0))).toFixed(3)}`);
   lines.push(`- SimplexShield：\`shield_min_cpa_m=${stateSummary.championGene.shield_min_cpa_m ?? 45}\`、\`shield_hold_ms=${stateSummary.championGene.shield_hold_ms ?? 8000}\`、候选重规划间隔 \`pol_replan_every=${stateSummary.championGene.pol_replan_every ?? 2}\` 控制周期`);
   if (stateSummary.lastUsv30) {
@@ -159,7 +159,7 @@ export function renderExperienceMd(lessons: Lesson[], stateSummary: {
   lines.push('## 方法论与反过拟合纪律');
   lines.push('');
   lines.push('- **决策内核同源**：Rust `marine-autonomy` 编译为 `wasm32-unknown-unknown`（零外部依赖、纯 `std`），在 Worker/DO 内调用与 TCP 服务完全相同的 `handle_message_state` NDJSON 接口（本机已做 302 条报文逐字节一致验证）。');
-  lines.push('- **物理与传感器同源**：USV Sim Lab 原生 50 Hz RK4 水动力与 `SensorSuite` 故障注入原样在 Worker/DO 内运行；决策层仅消费 GNSS/罗经/STW/SOG/link_ok/AIS/雷达观测，绝不读取真值。');
+  lines.push('- **协议 v4 原始点迹感知融合链**：雷达极坐标点迹（含 SNR 漏报、非相关海杂波虚警、2.1s 扫描周期、0.35s 延迟、岛礁与大型船舶上层建筑遮挡）、视觉 ±58° 视场角检测与 AIS 周期广播（含丢包/沉默/MMSI 跳变）→ Rust `TrackManager` 多源关联滤波 + 非 AIS 航迹滑窗测速 + 航位推算 → 策略与安全盾。决策层不再直接看到目标列表；20% 训练槽位注入 12m/18m/26m 回转试验辨识船型参数做跨船型鲁棒训练，盲测与 USV-30 固定 6.5m 基准船型。');
   lines.push('- **共同随机数锦标赛**：同代所有候选基因在完全相同的场景批次与传感器种子上比拼，消除抽样噪声。');
   lines.push('- **协议 v2 固定密封盲测与统计晋升**：训练集（每代新采样+硬例变异+USV-30 末航点瓶颈专项）→ 固定 200 局密封盲测集（现任冠军逐局结果缓存，挑战者与现任在完全相同考题上配对）→ 统计预筛（安全不降 + bootstrap 95% CI 下界>0 或净增到港≥3 且族安全零退化）→ USV-30 硬门槛（safety/strict/末航点到达均不得下降），杜绝小样本噪声换冠军。');
   lines.push('- **持续自适应**：晋升收缩扰动尺度、连续拒绝放大扰动尺度、短板场景族课程加权、硬例档案对抗变异。');

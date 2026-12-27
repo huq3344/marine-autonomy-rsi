@@ -20,6 +20,8 @@ import {
 import { SEED_CHAMPION_GENE } from './rsi/seed_champion.ts';
 import { buildGenerationLesson, renderExperienceMd, type Lesson } from './rsi/experience.ts';
 import { commitFilesToGithub } from './github_sync.ts';
+import { TRAIN_PERCEPTION } from './rsi/raw_perception.ts';
+import { trainHullForSlot } from './rsi/vessel_models.ts';
 
 const VAL_POOL_SIZE = 900;
 const BASE_SEED = 20261227;
@@ -112,8 +114,8 @@ function initialMeta(): Meta {
     consecutiveReject: 0,
     famWeights: FAMILIES.map(() => 1),
     elites: [{ gene: { ...champion }, reward: 0, gen: 0 }],
-    cfg: { pop: 8, trainN: 24, valN: 200, sliceEpisodes: 6, usv30Monitor: true },
-    protocolVersion: 3,
+    cfg: { pop: 8, trainN: 24, valN: 200, sliceEpisodes: 4, usv30Monitor: true },
+    protocolVersion: 4,
     blindStage: 'incumbent', blindCands: [], blindBi: 0, blindIncPer: [],
     blindPrePer: [], blindFinalIdx: [], blindFinalPer: [],
     blindResultsFinal: [], blindPassed: [], lastBlindGate: null,
@@ -131,7 +133,7 @@ function initialMeta(): Meta {
     injectedUsedTotal: 0, injectedUsedThisGen: 0, injectQueueCount: 0,
     pendingGithubSync: false, githubDirty: false,
     lastGithub: null, lastError: null, consecutiveErrors: 0,
-    sliceBudgetMs: 11000, autoSliceEpisodes: 6,
+    sliceBudgetMs: 11000, autoSliceEpisodes: 4,
     hardArchiveCount: 0, updatedAt: new Date().toISOString(),
   };
 }
@@ -183,20 +185,28 @@ export class RsiTrainer {
       if (!Array.isArray((merged as any)[ak])) (merged as any)[ak] = Array.isArray((base as any)[ak]) ? [...(base as any)[ak]] : [];
     }
     // Protocol migration: restart in-progress generation cleanly whenever evaluation regime changes
-    if (m.protocolVersion !== 3) {
-      merged.protocolVersion = 3;
+    if (m.protocolVersion !== 4) {
+      merged.protocolVersion = 4;
       merged.cfg = { ...merged.cfg, pop: 8, trainN: 24, valN: 200 };
       merged.phase = 'prepare';
-      merged.ci = 0; merged.si = 0; merged.vi = 0;
+      merged.ci = 0; merged.si = 0; merged.vi = 0; merged.trainCount = 0;
       merged.tStats = []; merged.tAcc = emptyAcc();
-      // Champion cache must be re-measured under the new policy+shield bridge for exact pairing
+      merged.pop = [];
+      merged.blindStage = 'incumbent'; merged.blindCands = []; merged.blindBi = 0;
+      merged.blindIncPer = []; merged.blindPrePer = []; merged.blindFinalIdx = []; merged.blindFinalPer = [];
+      merged.blindResultsFinal = []; merged.blindPassed = []; merged.usvQueue = []; merged.usvIdx = 0;
+      merged.usvResults = []; merged.usvAcc = emptyAcc(); merged.usvCurFailIdx = [];
+      // Champion cache must be re-measured under raw-plot TrackManager fusion for exact pairing
       merged.champBlind = null; merged.champUsv = null;
-      const restLessons = Array.isArray(merged.lessons) ? merged.lessons.filter((l) => l.tag !== 'protocol-v3') : [];
+      merged.mutScale = Math.max(merged.mutScale, 0.14);
+      merged.autoSliceEpisodes = Math.min(merged.autoSliceEpisodes || 4, 4);
+      merged.lastError = null; merged.consecutiveErrors = 0;
+      const restLessons = Array.isArray(merged.lessons) ? merged.lessons.filter((l) => l.tag !== 'protocol-v4') : [];
       merged.lessons = [{
-        id: `pv3-${Date.now()}`, gen: merged.generation, ts: new Date().toISOString(), kind: 'system',
-        title: '协议升级 v3（第二步）：演化策略代价权重 + PolicyModel + SimplexShield 安全盾闭环',
-        text: '候选不再只调 16 个 LabConfig 标量，而是同时演化「候选代价分量权重（j_clear/j_track/j_prog/j_smooth）+ PolicyModel 上下文代价权重网络（12 维上下文→8 隐藏→4 权重调整量，固定 12 维子空间 ES 编码）+ SimplexShield 参数（shield_min_cpa_m / shield_hold_ms）」，并锁定 SimplexShield 全程开启兜底（AH 学习提案不安全时硬切回 v6 基线 BC）。候选包含末航点末端速度包络缩放与方位直导候选，避免绕终点打转。v2→v3 迁移清空旧基线缓存，现任冠军在相同新控制器+安全盾桥接下重测固定盲测与 USV-30 后再配对晋升。',
-        tag: 'protocol-v3',
+        id: `pv4-${Date.now()}`, gen: merged.generation, ts: new Date().toISOString(), kind: 'system',
+        title: '协议升级 v4（第三步）：原始点迹 TrackManager 融合感知 + 跨船型鲁棒训练闭环',
+        text: '传感器仿真不再直接下发已关联目标列表，而是输出含漏报（SNR/海杂波门限/木船弱反射间歇）、虚警（非相关海杂波点迹）、延迟（0.35s 管线延迟+2.1s 扫描周期）、遮挡（岛礁多边形阴影+大船上建遮挡）的雷达/视觉原始点迹与 AIS 广播，经 WASM 桥送入 Rust fusion/tracker.rs 的 TrackManager 关联滤波、非 AIS 航迹滑窗测速与航位推算后，才进入学习策略+SimplexShield 决策。盲测与 USV-30 保持 6.5m 基准船型固定考题，但所有参与方（现任与候选）在完全相同的点迹随机种子实现（共同随机数 CRN）下配对；训练批次 20% 槽位注入辨识出的 12m/18m/26m 跨船型水动力参数（同样按槽位共享配对）。v3→v4 迁移保留当前冠军基因，清空旧盲测/USV30 缓存并在新感知链路下重测现任基线。',
+        tag: 'protocol-v4',
       }, ...restLessons].slice(0, 160);
     }
     return merged;
@@ -316,8 +326,9 @@ export class RsiTrainer {
       const trainSpecs: Spec[] = await this.loadChunked('ts:', trainCount, TS_CHUNK);
       const cand = m.pop[m.ci];
       while (ran < maxEp && m.si < trainSpecs.length && (Date.now() - tSlice) < m.sliceBudgetMs) {
-        const sc = trainSpecs[m.si];
-        const out = runEpisode(br, sc, cand);
+        const hull = trainHullForSlot(m.generation, m.si);
+        const sc = hull ? { ...trainSpecs[m.si], model: 'nomoto' } : trainSpecs[m.si];
+        const out = runEpisode(br, sc, cand, { perception: TRAIN_PERCEPTION, vesselParams: hull?.params });
         pushAcc(m.tAcc, out);
         m.totalEpisodes++;
         m.totalSimSeconds += sc.duration_s;
@@ -394,7 +405,7 @@ export class RsiTrainer {
         }
         const target = m.usvQueue[m.usvIdx];
         while (ran < maxEp && m.si < specs.length && (Date.now() - tSlice) < m.sliceBudgetMs) {
-          const out = runEpisode(br, specs[m.si], target.gene);
+          const out = runEpisode(br, specs[m.si], target.gene, { perception: TRAIN_PERCEPTION });
           pushAcc(m.usvAcc, out);
           m.totalEpisodes++;
           m.totalSimSeconds += specs[m.si].duration_s;
@@ -554,7 +565,7 @@ export class RsiTrainer {
       }
       while (ran < maxEp && m.si < blindN && (Date.now() - tSlice) < m.sliceBudgetMs) {
         const sc = blindSpecAt(m.si);
-        const out = runEpisode(br, sc, m.champion);
+        const out = runEpisode(br, sc, m.champion, { perception: TRAIN_PERCEPTION });
         m.blindIncPer.push(maskFromOutcome(out));
         m.totalEpisodes++; m.totalSimSeconds += sc.duration_s;
         m.si++; ran++;
@@ -590,7 +601,8 @@ export class RsiTrainer {
         }
         if (m.si < coreN) {
           const sc = blindSpecAt(m.si);
-          const out = runEpisode(br, sc, m.blindCands[m.bi]);
+          const out = runEpisode(br, sc, m.blindCands[m.bi], { perception: TRAIN_PERCEPTION });
+          if (!Array.isArray(m.blindPrePer[m.bi])) m.blindPrePer[m.bi] = [];
           m.blindPrePer[m.bi].push(maskFromOutcome(out));
           m.totalEpisodes++; m.totalSimSeconds += sc.duration_s;
           m.si++; ran++;
@@ -650,7 +662,8 @@ export class RsiTrainer {
         }
         if (m.si < blindN) {
           const sc = blindSpecAt(m.si);
-          const out = runEpisode(br, sc, m.blindCands[m.blindFinalIdx[m.bi]]);
+          const out = runEpisode(br, sc, m.blindCands[m.blindFinalIdx[m.bi]], { perception: TRAIN_PERCEPTION });
+          if (!Array.isArray(m.blindFinalPer[m.bi])) m.blindFinalPer[m.bi] = [];
           m.blindFinalPer[m.bi].push(maskFromOutcome(out));
           m.totalEpisodes++; m.totalSimSeconds += sc.duration_s;
           m.si++; ran++;
@@ -821,7 +834,9 @@ export class RsiTrainer {
         policy: policyBlockFromGene(m.champion),
         policy_summary: policySummary(m.champion),
         baseline_v6_gene: baseGene(),
-        promotion_protocol: 'v3_policy_cost_es_simplex_shield_fixed_blind_bootstrap_usv30_gate',
+        promotion_protocol: 'v4_raw_plots_trackmanager_policy_cost_es_simplex_shield_fixed_blind_usv30_gate',
+        perception: { mode: 'raw_plots -> Rust TrackManager', gate_m: TRAIN_PERCEPTION.gate_m, max_age_ms: TRAIN_PERCEPTION.max_age_ms, scan_period_s: TRAIN_PERCEPTION.scan_period_s, pipeline_delay_s: TRAIN_PERCEPTION.pipeline_delay_s, false_per_scan: TRAIN_PERCEPTION.false_per_scan },
+        cross_hull_train_mix: '20% of training slots (shared across all candidates) inject 12m/18m/26m identified Nomoto KT hulls; blind & USV-30 fixed on 6.5m reference hull',
         validation_last_draw: m.valResults.map((v) => ({ label: v.label, summary: { ...v.s, families: undefined } })),
         last_blind_gate: m.lastBlindGate,
         usv30_monitor_last: m.usv30Last,
@@ -926,6 +941,14 @@ export class RsiTrainer {
       usv30_last: meta.usv30Last,
       protocol_version: meta.protocolVersion,
       policy_summary: policySummary(meta.champion),
+      perception_summary: {
+        mode: 'raw_plots -> Rust TrackManager',
+        fusion: 'marine-autonomy fusion/tracker.rs TrackManager + non-AIS sliding-window velocity + dead-reckon',
+        gate_m: TRAIN_PERCEPTION.gate_m, max_age_ms: TRAIN_PERCEPTION.max_age_ms,
+        scan_period_s: TRAIN_PERCEPTION.scan_period_s, pipeline_delay_s: TRAIN_PERCEPTION.pipeline_delay_s,
+        false_per_scan: TRAIN_PERCEPTION.false_per_scan, ais_period_s: TRAIN_PERCEPTION.ais_period_s,
+        cross_hull_slots: '20% training slots (12m/18m/26m identified KT hulls), blind/USV-30 fixed on 6.5m reference',
+      },
       blind_size: meta.cfg.valN,
       champ_blind_valScore: meta.champBlind?.s?.valScore ?? null,
       last_blind_gate: meta.lastBlindGate,
@@ -1100,7 +1123,7 @@ function geneKeyOf(g: Gene): string {
 function policySummary(g: Gene) {
   const p = policyBlockFromGene(g) as any;
   return {
-    controller_stack: 'PolicyCostES + SimplexShield (BC fallback = Rust v6 LabBrain)',
+    controller_stack: 'RawPlots -> TrackManager -> PolicyCostES + SimplexShield (BC fallback = Rust v6 LabBrain)',
     mode: p.mode === 0 ? 'explicit_cost_weights' : 'PolicyModel_Weight_MLP',
     cost_scale: p.cost_scale,
     shield_min_cpa_m: p.shield_min_cpa_m,

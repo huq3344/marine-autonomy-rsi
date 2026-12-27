@@ -14,6 +14,7 @@ import { createInitialSimState, stepHydrodynamics, DEFAULT_DT_S, DEFAULT_VESSEL_
 import { SensorSuite, extractActuatorFaults, getActiveFaults } from '../usv_sim/sensors.ts';
 import { nedToWgs84, DEG2RAD, RAD2DEG, computeCpaTcpa, pointInPolygon, distanceToPolygon } from '../usv_sim/coords.ts';
 import { fullLabConfig, policyBlockFromGene, type Gene } from './genes.ts';
+import { RawPlotGenerator, type PerceptionConfig } from './raw_perception.ts';
 
 export interface WasmExports {
   memory: WebAssembly.Memory;
@@ -130,7 +131,7 @@ export interface RunEpisodeOpts {
   /** Override policy block (e.g. `{enabled:false}` for pure v6 baseline, or `use_shield:false` for ablation). */
   policyOverride?: Record<string, unknown>;
   /** Optional raw plot perception block (Step 3) passed to Rust TrackManager bridge. */
-  perception?: Record<string, unknown>;
+  perception?: PerceptionConfig;
   /** Optional custom VesselParams partial override (Step 3 cross-hull robustness). */
   vesselParams?: Partial<import('../usv_sim/types.ts').VesselParams>;
 }
@@ -155,6 +156,7 @@ export function runEpisode(br: WasmBridge, sc: any, gene?: Gene, opts?: RunEpiso
   let minRange = Infinity, minCpaPred = Infinity, maxXte = 0, sumXte = 0, xteN = 0;
   let collisions = 0, fenceBreaches = 0, rudderSat = 0, failsafe = false, minNogoDist = Infinity;
   let shieldInterv = 0, shieldBaseSteps = 0;
+  let percTrackSum = 0, percTrackN = 0, percBadFrames = 0;
   const rules = new Set<string>();
   const trail: Array<[number, number]> | undefined = opts?.captureTrace
     ? [[Number(state.north_m.toFixed(1)), Number(state.east_m.toFixed(1))]]
@@ -178,8 +180,12 @@ export function runEpisode(br: WasmBridge, sc: any, gene?: Gene, opts?: RunEpiso
     cruise_speed_ms: sc.target_speed_ms,
     config: opts?.rawConfig ? { dt_s: ctrlDt, ...opts.rawConfig } : fullCfg,
     policy: opts?.policyOverride ?? policyBlockFromGene(gene),
-    ...(opts?.perception ? { perception: opts.perception } : {}),
+    ...(opts?.perception?.enabled !== false && opts?.perception
+      ? { perception: { mode: opts.perception.mode ?? 'raw_plots', gate_m: opts.perception.gate_m, max_age_ms: opts.perception.max_age_ms, vel_window_ms: opts.perception.vel_window_ms } }
+      : {}),
   });
+  const usePerc = !!(opts?.perception && opts.perception.enabled !== false);
+  const percGen = usePerc ? new RawPlotGenerator(sensorSeed + 7919, opts.perception, br) : null;
 
   const segLens: number[] = [];
   let routeLen = 0;
@@ -206,7 +212,7 @@ export function runEpisode(br: WasmBridge, sc: any, gene?: Gene, opts?: RunEpiso
           confidence: trk.source === 'radar' ? 0.72 : 0.95,
         };
       });
-      lastResp = br.request({
+      const stepBody: Record<string, unknown> = {
         type: 'step',
         ts_ms: Math.round(obs.sim_time_s * 1000),
         dt_s: ctrlDt,
@@ -223,7 +229,17 @@ export function runEpisode(br: WasmBridge, sc: any, gene?: Gene, opts?: RunEpiso
           gnss_valid: obs.gnss_valid,
         },
         observations,
-      });
+      };
+      if (percGen) {
+        const pp = percGen.sample(state, targets, sc, obs, ctrlDt, br);
+        if (opts?.perception?.mode === 'nmea') stepBody.io_lines = pp.ioLines;
+        else stepBody.raw_plots = pp.rawPlots;
+      }
+      lastResp = br.request(stepBody);
+      if (usePerc && typeof lastResp.perc_tracks === 'number') {
+        percTrackSum += lastResp.perc_tracks; percTrackN++;
+        percBadFrames = lastResp.perc_sentences_bad ?? 0;
+      }
       if (!lastResp.ok) throw new Error(`Rust step error in ${sc.id}: ${JSON.stringify(lastResp)}`);
     }
 
@@ -349,6 +365,7 @@ export function runEpisode(br: WasmBridge, sc: any, gene?: Gene, opts?: RunEpiso
     sensor_seed: sensorSeed,
     shield_interventions: shieldInterv,
     shield_baseline_steps: shieldBaseSteps,
+    ...(usePerc ? { perc_mean_tracks: Number((percTrackSum / Math.max(1, percTrackN)).toFixed(2)), perc_bad_frames: percBadFrames, perception_mode: opts?.perception?.mode ?? 'raw_plots' } as any : {}),
     ...(trail ? { trail } : {}),
     ...(targetsTrail ? { targets_trail: targetsTrail } : {}),
   };

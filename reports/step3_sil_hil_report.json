@@ -1,0 +1,437 @@
+{
+  "generated_at": "2026-12-27T16:23:43.475Z",
+  "hull_identification": [
+    {
+      "profile_id": "usv_6_5m",
+      "label": "6.5m 基准 USV（USV-30 参考船型）",
+      "truth_K": 0.28,
+      "truth_T": 2.4,
+      "identified": {
+        "K": 0.27999,
+        "T": 2.3692,
+        "surge_drag_coeff": 0.07015,
+        "max_thrust_accel_ms2": 1.55,
+        "r2_yaw_fit": 0.9999,
+        "rmse_yaw_rate": 0.0245
+      },
+      "K_err_pct": 0,
+      "T_err_pct": 1.28,
+      "tactical_diameter_m": 41.1,
+      "steady_yaw_rate_degs": 9.416
+    },
+    {
+      "profile_id": "survey_usv_12m",
+      "label": "12m 近海测绘无人船（回转偏缓、大惯性）",
+      "truth_K": 0.21,
+      "truth_T": 3.6,
+      "identified": {
+        "K": 0.20999,
+        "T": 3.5615,
+        "surge_drag_coeff": 0.06299,
+        "max_thrust_accel_ms2": 1.32,
+        "r2_yaw_fit": 0.9999,
+        "rmse_yaw_rate": 0.0238
+      },
+      "K_err_pct": 0,
+      "T_err_pct": 1.07,
+      "tactical_diameter_m": 54.7,
+      "steady_yaw_rate_degs": 6.781
+    },
+    {
+      "profile_id": "patrol_18m",
+      "label": "18m 高速巡逻艇（高回转增益、大 T 滞后）",
+      "truth_K": 0.36,
+      "truth_T": 3.1,
+      "identified": {
+        "K": 0.35997,
+        "T": 3.0661,
+        "surge_drag_coeff": 0.04833,
+        "max_thrust_accel_ms2": 1.85,
+        "r2_yaw_fit": 0.9999,
+        "rmse_yaw_rate": 0.0424
+      },
+      "K_err_pct": 0.01,
+      "T_err_pct": 1.09,
+      "tactical_diameter_m": 31.9,
+      "steady_yaw_rate_degs": 15.772
+    },
+    {
+      "profile_id": "workboat_26m",
+      "label": "26m 工程工作船（低速大漂移、迟缓响应）",
+      "truth_K": 0.17,
+      "truth_T": 5.2,
+      "identified": {
+        "K": 0.16998,
+        "T": 5.1472,
+        "surge_drag_coeff": 0.05984,
+        "max_thrust_accel_ms2": 1.1,
+        "r2_yaw_fit": 0.9998,
+        "rmse_yaw_rate": 0.0296
+      },
+      "K_err_pct": 0.01,
+      "T_err_pct": 1.02,
+      "tactical_diameter_m": 68.1,
+      "steady_yaw_rate_degs": 5.044
+    }
+  ],
+  "sil_robustness": {
+    "rejected_invalid_lines_out_of_5_non_empty": 3,
+    "tracks_after_valid_ttm": 1,
+    "bad_sentences_after_n2k_batch": 3,
+    "tracks_after_ais_and_n2k": 1
+  },
+  "sil_comparison": [
+    {
+      "mode": "direct_v6_baseline",
+      "n": 9,
+      "safety": 8,
+      "strict": 7,
+      "goal": 3,
+      "strict_goal": 3,
+      "collisions_ep": 0,
+      "fence_ep": 0,
+      "max_bad_nmea": 0,
+      "shield_interventions": 0,
+      "mean_tracks": 0,
+      "wall_s": 8
+    },
+    {
+      "mode": "direct_policy_shield",
+      "n": 9,
+      "safety": 9,
+      "strict": 8,
+      "goal": 6,
+      "strict_goal": 6,
+      "collisions_ep": 0,
+      "fence_ep": 0,
+      "max_bad_nmea": 0,
+      "shield_interventions": 9,
+      "mean_tracks": 0,
+      "wall_s": 11.8
+    },
+    {
+      "mode": "raw_plots_trackmanager_shield",
+      "n": 9,
+      "safety": 9,
+      "strict": 9,
+      "goal": 8,
+      "strict_goal": 8,
+      "collisions_ep": 0,
+      "fence_ep": 0,
+      "max_bad_nmea": 0,
+      "shield_interventions": 13,
+      "mean_tracks": 5.17,
+      "wall_s": 15.5
+    },
+    {
+      "mode": "nmea0183_n2k_sensorfeed_shield",
+      "n": 9,
+      "safety": 8,
+      "strict": 8,
+      "goal": 6,
+      "strict_goal": 6,
+      "collisions_ep": 0,
+      "fence_ep": 0,
+      "max_bad_nmea": 0,
+      "shield_interventions": 18,
+      "mean_tracks": 5.29,
+      "wall_s": 16.1
+    }
+  ],
+  "cross_hull": [
+    {
+      "profile": "usv_6_5m",
+      "label": "6.5m 基准 USV（USV-30 参考船型）",
+      "safety": 9,
+      "strict": 9,
+      "goal": 8,
+      "collisions_ep": 0
+    },
+    {
+      "profile": "survey_usv_12m",
+      "label": "12m 近海测绘无人船（回转偏缓、大惯性）",
+      "safety": 9,
+      "strict": 8,
+      "goal": 5,
+      "collisions_ep": 0
+    },
+    {
+      "profile": "patrol_18m",
+      "label": "18m 高速巡逻艇（高回转增益、大 T 滞后）",
+      "safety": 9,
+      "strict": 9,
+      "goal": 7,
+      "collisions_ep": 0
+    },
+    {
+      "profile": "workboat_26m",
+      "label": "26m 工程工作船（低速大漂移、迟缓响应）",
+      "safety": 8,
+      "strict": 6,
+      "goal": 6,
+      "collisions_ep": 1
+    }
+  ],
+  "hil": {
+    "nmea": {
+      "mode": "nmea",
+      "scenarios": [
+        {
+          "hil": {
+            "scenario_id": "rsi-R1_track_env-51000000",
+            "min_range_m": 447.3,
+            "final_wp_dist_m": 20.4,
+            "final_wp_reached": true,
+            "collisions": 0,
+            "fence_breaches": 0,
+            "failsafe_triggered": false,
+            "safety_pass_cpa_col_fence": true,
+            "rudder_deg_end": 5.25,
+            "rx_packets": 1801,
+            "bad_act_checksums": 0,
+            "dropped_replies": 0,
+            "bus_tx_lines": 1770,
+            "bus_corrupted_lines_rejected_expected": 0,
+            "udp_rtt_ms": {
+              "min": 0.96,
+              "mean": 1.532,
+              "p95": 2.094,
+              "max": 10.735
+            }
+          },
+          "sil_ref": {
+            "scenario_id": "rsi-R1_track_env-51000000",
+            "min_range_m": 447.3,
+            "final_wp_dist_m": 20.4,
+            "final_wp_reached": true,
+            "collisions": 0,
+            "fence_breaches": 0,
+            "safety_pass": true,
+            "strict_all": true,
+            "perc_bad_frames": 0
+          },
+          "diff_min_range_m": 0,
+          "diff_goal_dist_m": 0,
+          "parity_with_sil": true
+        },
+        {
+          "hil": {
+            "scenario_id": "rsi-R3_multi_ship-51000274",
+            "min_range_m": 110.5,
+            "final_wp_dist_m": 11.4,
+            "final_wp_reached": true,
+            "collisions": 0,
+            "fence_breaches": 0,
+            "failsafe_triggered": false,
+            "safety_pass_cpa_col_fence": true,
+            "rudder_deg_end": 0,
+            "rx_packets": 1221,
+            "bad_act_checksums": 0,
+            "dropped_replies": 0,
+            "bus_tx_lines": 1209,
+            "bus_corrupted_lines_rejected_expected": 0,
+            "udp_rtt_ms": {
+              "min": 0.91,
+              "mean": 1.377,
+              "p95": 1.863,
+              "max": 2.771
+            }
+          },
+          "sil_ref": {
+            "scenario_id": "rsi-R3_multi_ship-51000274",
+            "min_range_m": 110.5,
+            "final_wp_dist_m": 11.4,
+            "final_wp_reached": true,
+            "collisions": 0,
+            "fence_breaches": 0,
+            "safety_pass": true,
+            "strict_all": true,
+            "perc_bad_frames": 0
+          },
+          "diff_min_range_m": 0,
+          "diff_goal_dist_m": 0,
+          "parity_with_sil": true
+        },
+        {
+          "hil": {
+            "scenario_id": "rsi-R5_fishing_farm-51000548",
+            "min_range_m": 63.8,
+            "final_wp_dist_m": 41.1,
+            "final_wp_reached": true,
+            "collisions": 0,
+            "fence_breaches": 0,
+            "failsafe_triggered": false,
+            "safety_pass_cpa_col_fence": true,
+            "rudder_deg_end": -5.25,
+            "rx_packets": 1201,
+            "bad_act_checksums": 0,
+            "dropped_replies": 0,
+            "bus_tx_lines": 1655,
+            "bus_corrupted_lines_rejected_expected": 0,
+            "udp_rtt_ms": {
+              "min": 1.134,
+              "mean": 1.894,
+              "p95": 2.6,
+              "max": 3.646
+            }
+          },
+          "sil_ref": {
+            "scenario_id": "rsi-R5_fishing_farm-51000548",
+            "min_range_m": 63.8,
+            "final_wp_dist_m": 41.1,
+            "final_wp_reached": true,
+            "collisions": 0,
+            "fence_breaches": 0,
+            "safety_pass": false,
+            "strict_all": false,
+            "perc_bad_frames": 0
+          },
+          "diff_min_range_m": 0,
+          "diff_goal_dist_m": 0,
+          "parity_with_sil": true
+        }
+      ]
+    },
+    "raw_plots": {
+      "mode": "raw_plots",
+      "scenarios": [
+        {
+          "hil": {
+            "scenario_id": "rsi-R1_track_env-51000000",
+            "min_range_m": 457.5,
+            "final_wp_dist_m": 19.9,
+            "final_wp_reached": true,
+            "collisions": 0,
+            "fence_breaches": 0,
+            "failsafe_triggered": false,
+            "safety_pass_cpa_col_fence": true,
+            "rudder_deg_end": 5.01,
+            "rx_packets": 1801,
+            "bad_act_checksums": 0,
+            "dropped_replies": 0,
+            "bus_tx_lines": 0,
+            "bus_corrupted_lines_rejected_expected": 0,
+            "udp_rtt_ms": {
+              "min": 0.88,
+              "mean": 1.418,
+              "p95": 1.98,
+              "max": 11.295
+            }
+          },
+          "sil_ref": {
+            "scenario_id": "rsi-R1_track_env-51000000",
+            "min_range_m": 457.5,
+            "final_wp_dist_m": 19.9,
+            "final_wp_reached": true,
+            "collisions": 0,
+            "fence_breaches": 0,
+            "safety_pass": true,
+            "strict_all": true,
+            "perc_bad_frames": 0
+          },
+          "diff_min_range_m": 0,
+          "diff_goal_dist_m": 0,
+          "parity_with_sil": true
+        },
+        {
+          "hil": {
+            "scenario_id": "rsi-R3_multi_ship-51000274",
+            "min_range_m": 118.1,
+            "final_wp_dist_m": 13.9,
+            "final_wp_reached": true,
+            "collisions": 0,
+            "fence_breaches": 0,
+            "failsafe_triggered": false,
+            "safety_pass_cpa_col_fence": true,
+            "rudder_deg_end": 4.05,
+            "rx_packets": 1221,
+            "bad_act_checksums": 0,
+            "dropped_replies": 0,
+            "bus_tx_lines": 0,
+            "bus_corrupted_lines_rejected_expected": 0,
+            "udp_rtt_ms": {
+              "min": 0.962,
+              "mean": 1.436,
+              "p95": 1.892,
+              "max": 2.847
+            }
+          },
+          "sil_ref": {
+            "scenario_id": "rsi-R3_multi_ship-51000274",
+            "min_range_m": 118.1,
+            "final_wp_dist_m": 13.9,
+            "final_wp_reached": true,
+            "collisions": 0,
+            "fence_breaches": 0,
+            "safety_pass": true,
+            "strict_all": true,
+            "perc_bad_frames": 0
+          },
+          "diff_min_range_m": 0,
+          "diff_goal_dist_m": 0,
+          "parity_with_sil": true
+        },
+        {
+          "hil": {
+            "scenario_id": "rsi-R5_fishing_farm-51000548",
+            "min_range_m": 66.2,
+            "final_wp_dist_m": 261.5,
+            "final_wp_reached": false,
+            "collisions": 0,
+            "fence_breaches": 0,
+            "failsafe_triggered": false,
+            "safety_pass_cpa_col_fence": true,
+            "rudder_deg_end": -8.96,
+            "rx_packets": 1201,
+            "bad_act_checksums": 0,
+            "dropped_replies": 0,
+            "bus_tx_lines": 0,
+            "bus_corrupted_lines_rejected_expected": 0,
+            "udp_rtt_ms": {
+              "min": 0.634,
+              "mean": 1.692,
+              "p95": 2.299,
+              "max": 3.663
+            }
+          },
+          "sil_ref": {
+            "scenario_id": "rsi-R5_fishing_farm-51000548",
+            "min_range_m": 66.2,
+            "final_wp_dist_m": 261.5,
+            "final_wp_reached": false,
+            "collisions": 0,
+            "fence_breaches": 0,
+            "safety_pass": true,
+            "strict_all": false,
+            "perc_bad_frames": 0
+          },
+          "diff_min_range_m": 0,
+          "diff_goal_dist_m": 0,
+          "parity_with_sil": true
+        }
+      ]
+    },
+    "bus_corruption": {
+      "scenario_id": "rsi-R1_track_env-51000000",
+      "min_range_m": 443.5,
+      "final_wp_dist_m": 20.5,
+      "final_wp_reached": true,
+      "collisions": 0,
+      "fence_breaches": 0,
+      "failsafe_triggered": false,
+      "safety_pass_cpa_col_fence": true,
+      "rudder_deg_end": 5.25,
+      "rx_packets": 1801,
+      "bad_act_checksums": 0,
+      "dropped_replies": 0,
+      "bus_tx_lines": 1770,
+      "bus_corrupted_lines_rejected_expected": 239,
+      "udp_rtt_ms": {
+        "min": 0.895,
+        "mean": 1.443,
+        "p95": 1.959,
+        "max": 10.934
+      }
+    }
+  }
+}

@@ -7,6 +7,7 @@ import bridgeModule from './bridge.wasm';
 import { FAMILIES, generateScenario, mutateScenario, RNG, makeFault, ALL_FAULTS, type Spec } from './rsi/scenario_gen.ts';
 import { WasmBridge, runEpisode } from './rsi/evaluator.ts';
 import { baseGene, type Gene } from './rsi/genes.ts';
+import { TRAIN_PERCEPTION } from './rsi/raw_perception.ts';
 
 export { RsiTrainer } from './trainer.ts';
 export { Live3D } from './live3d_do.ts';
@@ -85,8 +86,9 @@ export default {
         const brBase = new WasmBridge(bridgeModule as unknown as WebAssembly.Module);
         const brChamp = new WasmBridge(bridgeModule as unknown as WebAssembly.Module);
         const compare = body.compare !== false;
-        const outBase = compare ? runEpisode(brBase, sc, baseGene(), { captureTrace: true }) : null;
-        const outChamp = runEpisode(brChamp, sc, champion, { captureTrace: true });
+        const percOpt = body.perception === false ? undefined : (body.perceptionMode === 'nmea' ? { ...TRAIN_PERCEPTION, mode: 'nmea' as const } : TRAIN_PERCEPTION);
+        const outBase = compare ? runEpisode(brBase, sc, baseGene(), { captureTrace: true, perception: percOpt, policyOverride: { enabled: false } }) : null;
+        const outChamp = runEpisode(brChamp, sc, champion, { captureTrace: true, perception: percOpt });
 
         const brief = (r: any) => r ? {
           safety_pass: r.safety_pass, strict_all: r.strict_all, strict_goal: r.strict_goal,
@@ -96,6 +98,7 @@ export default {
           failsafe_triggered: r.failsafe_triggered, fail_codes: r.fail_codes, reward: r.reward,
           triggered_rules: r.triggered_rules, route_completion: r.route_completion,
           trail: r.trail, targets_trail: r.targets_trail, wall_ms: r.wall_ms,
+          perc_mean_tracks: r.perc_mean_tracks, perc_bad_frames: r.perc_bad_frames, shield_interventions: r.shield_interventions,
         } : null;
 
         const scenarioView = {

@@ -63,6 +63,7 @@ interface MetaInfo {
   pass_now: boolean;
   rule_cited_live: boolean;
   live: { min_range_m: number; max_xte_m: number; collisions: number; fence_breaches: number };
+  perception?: { mode: string; fused_count: number; raw_count: number; bad_sentences: number; fused_tracks?: any[] };
   family?: string; model?: string; tag?: string;
   mode?: 'ai_random' | 'usv30';
   family_filter?: string; fault_filter?: string; intensity?: number;
@@ -306,6 +307,16 @@ export function CloudSupervisorApp() {
           className="px-2.5 py-1 rounded border border-emerald-600/70 bg-emerald-950/50 text-emerald-200 cursor-pointer hover:bg-emerald-900/50"
           title="用 RsiTrainer 当前最新冠军基因重跑当前场景"
         >⚡ 立即应用最新冠军重跑本局</button>
+        <div className="flex items-center gap-1 border border-cyan-800/50 rounded px-1.5 py-0.5 bg-[#0A1322]" title="第三步感知链：切换本船进入决策层的传感器输入形式">
+          <span className="text-cyan-300/90 text-[10px] font-semibold px-1">感知链:</span>
+          {([['raw_plots', '原始点迹→TrackManager'], ['nmea', 'NMEA0183/N2K总线'], ['off', '直接观测']] as const).map(([m, label]) => (
+            <button
+              key={m}
+              onClick={() => send({ type: 'set_live_options', perceptionMode: m })}
+              className={`px-2 py-0.5 rounded text-[10px] cursor-pointer ${(meta?.perception?.mode ?? 'raw_plots') === m ? 'bg-cyan-900 text-cyan-100 border border-cyan-500' : 'text-slate-400 hover:text-slate-200'}`}
+            >{label}</button>
+          ))}
+        </div>
         <div className="ml-auto flex items-center gap-1 text-[10px] font-mono">
           <span className="text-slate-400 mr-1">速度</span>
           {[0.5, 1, 2, 4, 8].map((sp) => (
@@ -564,6 +575,29 @@ export function CloudSupervisorApp() {
                     <span>时间: {snapshot!.sim_time_s.toFixed(1)} / {meta.duration_s}s</span>
                   </div>
                 </div>
+              </section>
+
+              <section className="rounded border border-cyan-900/40 bg-[#0B1622] p-3 space-y-1.5">
+                <div className="flex justify-between items-center text-xs font-semibold text-cyan-200">
+                  <span>感知融合链（Rust TrackManager）</span>
+                  <span className={`px-1.5 py-0.5 rounded text-[10px] font-mono ${(meta.perception?.mode ?? 'raw_plots') === 'off' ? 'bg-slate-800 text-slate-400' : 'bg-cyan-950 text-cyan-200 border border-cyan-700/50'}`}>
+                    {meta.perception?.mode === 'nmea' ? 'NMEA0183/N2K → SensorFeed' : meta.perception?.mode === 'raw_plots' ? '原始点迹 raw_plots' : '直接观测（未开融合）'}
+                  </span>
+                </div>
+                {meta.perception && meta.perception.mode !== 'off' ? (
+                  <div className="text-[11px] font-mono text-slate-300 space-y-0.5">
+                    <div className="flex justify-between"><span className="text-slate-400">TrackManager 融合航迹数</span><b className="text-cyan-300">{meta.perception.fused_count}</b></div>
+                    {meta.perception.mode === 'raw_plots' && (
+                      <div className="flex justify-between"><span className="text-slate-400">本拍输入原始点迹</span><span>{meta.perception.raw_count}</span></div>
+                    )}
+                    {meta.perception.mode === 'nmea' && (
+                      <div className="flex justify-between"><span className="text-slate-400">累计拒绝坏 NMEA 语句</span><span className={meta.perception.bad_sentences > 0 ? 'text-amber-300' : 'text-emerald-300'}>{meta.perception.bad_sentences}</span></div>
+                    )}
+                    <div className="text-[10px] text-slate-500 leading-snug pt-0.5">含漏报 / 海杂波虚警 / 扫描与管线延迟 / 遮挡点迹，仅融合航迹进入策略与安全盾（不读目标真值）</div>
+                  </div>
+                ) : (
+                  <div className="text-[10px] text-slate-400">当前为直接观测模式；点上方「感知链」按钮可切换为原始点迹融合或 NMEA/N2K 总线模式。</div>
+                )}
               </section>
 
               <section className="rounded border border-[#1E293B] bg-[#0E1522] p-3 space-y-2">

@@ -1,0 +1,74 @@
+[
+  {
+    "profile_id": "usv_6_5m",
+    "label": "6.5m 基准 USV（USV-30 参考船型）",
+    "truth_K": 0.28,
+    "truth_T": 2.4,
+    "identified": {
+      "K": 0.27999,
+      "T": 2.3692,
+      "surge_drag_coeff": 0.07015,
+      "max_thrust_accel_ms2": 1.55,
+      "r2_yaw_fit": 0.9999,
+      "rmse_yaw_rate": 0.0245
+    },
+    "K_err_pct": 0,
+    "T_err_pct": 1.28,
+    "tactical_diameter_m": 41.1,
+    "steady_yaw_rate_degs": 9.416
+  },
+  {
+    "profile_id": "survey_usv_12m",
+    "label": "12m 近海测绘无人船（回转偏缓、大惯性）",
+    "truth_K": 0.21,
+    "truth_T": 3.6,
+    "identified": {
+      "K": 0.20999,
+      "T": 3.5615,
+      "surge_drag_coeff": 0.06299,
+      "max_thrust_accel_ms2": 1.32,
+      "r2_yaw_fit": 0.9999,
+      "rmse_yaw_rate": 0.0238
+    },
+    "K_err_pct": 0,
+    "T_err_pct": 1.07,
+    "tactical_diameter_m": 54.7,
+    "steady_yaw_rate_degs": 6.781
+  },
+  {
+    "profile_id": "patrol_18m",
+    "label": "18m 高速巡逻艇（高回转增益、大 T 滞后）",
+    "truth_K": 0.36,
+    "truth_T": 3.1,
+    "identified": {
+      "K": 0.35997,
+      "T": 3.0661,
+      "surge_drag_coeff": 0.04833,
+      "max_thrust_accel_ms2": 1.85,
+      "r2_yaw_fit": 0.9999,
+      "rmse_yaw_rate": 0.0424
+    },
+    "K_err_pct": 0.01,
+    "T_err_pct": 1.09,
+    "tactical_diameter_m": 31.9,
+    "steady_yaw_rate_degs": 15.772
+  },
+  {
+    "profile_id": "workboat_26m",
+    "label": "26m 工程工作船（低速大漂移、迟缓响应）",
+    "truth_K": 0.17,
+    "truth_T": 5.2,
+    "identified": {
+      "K": 0.16998,
+      "T": 5.1472,
+      "surge_drag_coeff": 0.05984,
+      "max_thrust_accel_ms2": 1.1,
+      "r2_yaw_fit": 0.9998,
+      "rmse_yaw_rate": 0.0296
+    },
+    "K_err_pct": 0.01,
+    "T_err_pct": 1.02,
+    "tactical_diameter_m": 68.1,
+    "steady_yaw_rate_degs": 5.044
+  }
+]
