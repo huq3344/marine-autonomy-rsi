@@ -67,6 +67,7 @@ interface Meta {
   runningSinceMs: number | null;
   injectedUsedTotal: number;
   injectedUsedThisGen: number;
+  injectQueueCount: number;
   pendingGithubSync: boolean;
   githubDirty: boolean;
   lastGithub: { ok: boolean; sha?: string; htmlUrl?: string; at?: string; error?: string; message?: string } | null;
@@ -101,7 +102,7 @@ function initialMeta(): Meta {
     lastGenPromoted: null, lastGenRecord: null,
     history: [], lessons: [],
     totalEpisodes: 0, totalSimSeconds: 0, trainingWallMs: 0, runningSinceMs: null,
-    injectedUsedTotal: 0, injectedUsedThisGen: 0,
+    injectedUsedTotal: 0, injectedUsedThisGen: 0, injectQueueCount: 0,
     pendingGithubSync: false, githubDirty: false,
     lastGithub: null, lastError: null, consecutiveErrors: 0,
     sliceBudgetMs: 11000, autoSliceEpisodes: 6,
@@ -414,6 +415,7 @@ export class RsiTrainer {
       }
       await this.ctx.storage.put('injectQueue', queue);
       m.injectedUsedTotal += m.injectedUsedThisGen;
+      m.injectQueueCount = queue.length;
     }
 
     for (let i = trainSpecs.length - 1; i > 0; i--) {
@@ -684,6 +686,7 @@ export class RsiTrainer {
       last_error: meta.lastError,
       config: cfg,
       updated_at: meta.updatedAt,
+      inject_queue_length: meta.injectQueueCount ?? 0,
       last_preview: meta.lastPreview ?? null,
     };
   }
@@ -802,6 +805,7 @@ export class RsiTrainer {
         }
         while (queue.length > 60) queue.shift();
         await this.ctx.storage.put('injectQueue', queue);
+        m.injectQueueCount = queue.length;
 
         m.lessons.unshift({
           id: `inj-${Date.now()}`, gen: m.generation, ts: new Date().toISOString(), kind: 'inject',

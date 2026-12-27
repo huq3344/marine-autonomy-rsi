@@ -2,6 +2,13 @@
 
 本仓库承载 **Cloudflare Workers WASM + Durable Objects + Pages + GitHub 参数归档** 的船舶自动驾驶 AI 注入持续训练系统。
 
+## 线上已部署实例（持续 7×24 自动迭代中）
+
+- **前端（Cloudflare Pages）**：https://marine-autonomy-rsi.pages.dev/
+  - 默认通过同源 Pages Function `/api/*`（`functions/api/[[path]].js`）在 Cloudflare 内网转发到 Worker —— 即使客户端网络无法直连 `*.workers.dev` 也可完整使用所有功能。
+- **Worker API**：https://marine-autonomy-rsi.huq3333-hotmail.workers.dev （`RsiTrainer` Durable Object：`global-rsi-trainer`）
+- **参数与经验自动归档**：本仓库 `rsi/champion_config.json`、`rsi/history.json`、`rsi/EXPERIENCE.md`（每次晋升自动原子提交；无晋升时每满 4 代检查点提交；前端「立即同步 GitHub」可随时手动提交）。
+
 ## 架构
 
 ```

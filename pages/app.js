@@ -37,9 +37,8 @@
   }
 
   async function api(path, method = 'GET', body) {
-    if (!apiBase) throw new Error('请先填写 Worker API 地址并点击「连接」');
-    const t0 = performance.now();
-    const resp = await fetch(apiBase + path, {
+        const t0 = performance.now();
+    const resp = await fetch((apiBase || '') + path, {
       method,
       headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
       body: body !== undefined ? JSON.stringify(body) : undefined,
@@ -91,6 +90,7 @@
       $('kpiUsv').textContent = '待抽检';
     }
     $('kpiSlice').textContent = `${s.auto_slice_episodes} 局/片`;
+    $('kpiInj').textContent = `${s.inject_queue_length ?? 0} 例待训`;
     $('kpiWall').textContent = `单次 alarm 墙钟预算上限 11 s 自动分片`;
     $('startBtn').disabled = !!s.running;
     $('pauseBtn').disabled = !s.running;
@@ -171,6 +171,18 @@
     plot((r) => r.usv30_champion?.strict_all, y30, '#34d399', 2);
     plot((r) => r.usv30_champion?.final_wp_reached, y30, '#facc15', 2);
     plot((r) => r.usv30_champion?.safety_pass, y30, '#a78bfa', 2);
+    // Visible markers even when only 1 generation has completed
+    const drawDots = (get, yFn, color) => {
+      history.forEach((r, i) => {
+        const yv = get(r);
+        if (yv == null || Number.isNaN(yv)) return;
+        ctx.beginPath(); ctx.arc(xAt(i), yFn(yv), 3.2, 0, Math.PI * 2); ctx.fillStyle = color; ctx.fill();
+      });
+    };
+    drawDots((r) => r.validation?.[0]?.summary?.valScore, yScore, '#38bdf8');
+    drawDots((r) => r.usv30_champion?.strict_all, y30, '#34d399');
+    drawDots((r) => r.usv30_champion?.final_wp_reached, y30, '#facc15');
+    drawDots((r) => r.usv30_champion?.safety_pass, y30, '#a78bfa');
     ctx.lineWidth = 1;
     ctx.fillStyle = '#7f94b0';
     ctx.fillText(`第 ${history[0].gen} 代`, padL, c.height - 12);
@@ -266,7 +278,7 @@
       ctx.fillStyle = '#06101d'; ctx.font = 'bold 11px sans-serif'; ctx.textAlign = 'center'; ctx.fillText(String(i + 1), x, y + 4); ctx.textAlign = 'left';
     });
     const lastWp = sc.waypoints[sc.waypoints.length - 1];
-    ctx.beginPath(); ctx.arc(X(lastWp.north_m, lastWp.east_m), Math.max(2, 60 * scale), 0, Math.PI * 2);
+    ctx.beginPath(); ctx.arc(X(lastWp.north_m, lastWp.east_m), Y(lastWp.north_m), Math.max(2, 60 * scale), 0, Math.PI * 2);
     ctx.strokeStyle = 'rgba(250,204,21,.65)'; ctx.setLineDash([4, 4]); ctx.lineWidth = 1.5; ctx.stroke(); ctx.setLineDash([]);
 
     // Targets trails
@@ -287,7 +299,7 @@
       tr.forEach(([n, e], i) => { const x = X(n, e), y = Y(n); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
       ctx.stroke(); ctx.setLineDash([]);
       const last = tr[tr.length - 1];
-      ctx.beginPath(); ctx.arc(X(last[0], last[1]), 5, 0, Math.PI * 2); ctx.fillStyle = color; ctx.fill();
+      ctx.beginPath(); ctx.arc(X(last[0], last[1]), Y(last[0]), 5, 0, Math.PI * 2); ctx.fillStyle = color; ctx.fill();
     };
     drawTrail(data.baseline?.trail, '#fb923c', [6, 4]);
     drawTrail(data.champion?.trail, '#38bdf8', []);
@@ -436,6 +448,8 @@
   $('previewBtn').addEventListener('click', () => runPreview(null));
 
   // Initial draw placeholder & polling
+  refreshStatus();
+  setInterval(refreshStatus, 2500);
   drawSeaMap({
     scenario: { family: '示例占位', model: 'nomoto', duration_s: 110, target_speed_ms: 4.5, waypoints: [{ north_m: 0, east_m: 0 }, { north_m: 450, east_m: 300 }, { north_m: 900, east_m: 80 }], no_go_zones: [{ vertices: [{ north_m: 250, east_m: 80 }, { north_m: 360, east_m: 90 }, { north_m: 360, east_m: 190 }, { north_m: 250, east_m: 180 }] }], ownship_init: { north_m: 0, east_m: 0 }, targets: [], pass_criteria: { max_xte_m: 60 }, scheduled_faults: [] },
     champion: { trail: [[0, 0], [220, 130], [460, 250], [700, 150], [900, 80]] },
