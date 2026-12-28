@@ -2171,3 +2171,28 @@ fn _unused_ais(_m: AisMessage) {}
 fn _unused_dist(a: GeoPoint, b: GeoPoint) -> f64 { distance_m(a, b) }
 #[allow(dead_code)]
 fn _unused_src() -> SensorSource { SensorSource::Radar }
+
+// ---------------------------------------------------------------------------
+// Native-only in-process host interface (used by shipboard daemon rlib linking).
+// Compiled out on wasm32 so bridge.wasm binary remains byte-for-byte unchanged.
+// ---------------------------------------------------------------------------
+#[cfg(not(target_arch = "wasm32"))]
+fn native_bridge_lock() -> std::sync::MutexGuard<'static, ()> {
+  static MU: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+  MU.get_or_init(|| std::sync::Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Clear all bridge static state (brain, PolicyBridge policy/GRU/shield, TrackManager) and apply reset request.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn native_bridge_reset(line: &str) -> String {
+  let _guard = native_bridge_lock();
+  reset_server_state();
+  dispatch_line(line)
+}
+
+/// Dispatch any NDJSON bridge request (step / policy_status / build_info / set_route ...) in-process.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn native_bridge_call(line: &str) -> String {
+  let _guard = native_bridge_lock();
+  dispatch_line(line)
+}

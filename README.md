@@ -320,10 +320,11 @@ node scripts/test_vlm_odd.mjs            # 本地 mock 云端 API 测 0.1~0.5 Hz
 - 直接学习 `cw[12]`（mode 4/5）有效性检验见 `reports/es_direct_policy_check.json`；多核原生并行仿真输出 Wilson 与 Clopper-Pearson 置信区间及诚实的 `planned/completed` 计数。
 - **3,600 局广泛随机场景实测**（`reports/native_random_3600.json`，3,600/3,600 跑完）：**OBB 碰撞 56 局（1.556%，CP95 上界 2.088%）**、越界 9 局、纯航次有效完成 88.89%。**尚未达到 5–10 万局 0 碰撞目标，也不能声称已具备脱离安全员的全自主商用能力。**
 
-### D. 原生船载守护与安全案
-- `shipboard/` 独立纯 `std` Rust crate（独立 `[workspace]`，零外部依赖）：绝对截止硬节拍与抖动统计、独立监督线程看门狗（超时发 `$PMRSI` mode=1/thrust=0 应急停车并原子锁存）、SHA-256 模型包常量时间校验防篡改、UDP NMEA 0183 闭环。
-- 实测：8/8 单测、二进制自测 14/14 通过（20 Hz 健康环 p99 55.951ms/超期 0；注入 420ms 阻塞时看门狗在预算外约 2ms 触发急停并锁存；篡改 1 字节拒载且正常指令 0 包）。
-- 边界：守护进程当前内部为权重参数化 PD 控制律，尚未直接链接完整 `PolicyBridge`；测试环境为 Windows 非 RTOS + loopback UDP，HIL 与实船试验未完成。
+### D. 原生船载守护、完整 PolicyBridge 原生闭环与安全案
+- **原生链接与线上完全相同的 `PolicyBridge`**：`shipboard`（独立 `[workspace]`，纯 `std`、零 crates.io 第三方依赖）通过 `shipboard/bridge_host` 以 `[lib] path = "../../wasm/src/lib.rs"` 将桥源码原生编译为 `rlib` 链接进守护进程；`native_bridge_reset`/`native_bridge_call` 仅在 `#[cfg(not(target_arch = "wasm32"))]` 编译，**`bridge.wasm` 字节零变化**（md5 均为 `6049d4bf…`）。模型包在 `weights.bin` 之外新增成对 `bridge_reset.json` + `reset_sha256` 常量时间校验；默认 `--policy 1` 直接输出桥内策略 + `TrackManager` + `SimplexShield` + L0 + 桥内自动驾驶仪的 `rudder_deg`/`thrust_pct`（桥 failsafe 发 mode=2，看门狗发并锁存 mode=1；`--policy 0` 保留原 PD 底盘自测律）。心跳在策略计算完成后刷新，策略前向卡死同样触发看门狗。
+- 自测实测：10/10 Rust 单测、二进制自测 **22/22** 通过（原生 PolicyBridge 平均前向 **1.284ms**/最大 1.953ms、GRU 已加载；`pol_mode=1` MLP 环 `policy_probe` 前向通过、平均 1.082ms；420ms 阻塞看门狗预算外约 2ms 急停锁存；权重与 `bridge_reset.json` 单字节篡改拒载且正常指令 0 包）。
+- **USV-30 全 30 场景外部独立进程 E2E**（`scripts/test_shipboard_policy_bridge.mjs`，报告 `reports/shipboard_policy_bridge_e2e.json`）：Node 端 50 Hz RK4 物理 + `SensorSuite` + `RawPlotGenerator` 仅把 `own` 与原始雷达/AIS/EO 点迹经 UDP 发给 30 个独立 `rsi_shipboard.exe` 进程，回收 `$PMRSI` 闭环——**142s 实时跑完 30/30，OBB 碰撞 0、越界 0、`safety_pass` 30/30、纯航次有效完成 26/27 = 96.3%（≥95% 门控达标）、3 个演练局 `effective_mission` 3/3、看门狗误触发 0**；36,400 次前向加权均值 **1.698ms**（单次最大 17.126ms，非 RTOS OS 尖峰）。同窗口 `pol_mode=1` TinyMLP 神经策略也在船端成功到达终点（20.3m，`safety_pass`）。外部进程级看门狗卡死锁存与策略包篡改拒载测试均通过。唯一与云端同步参考不同的是 `acc_gnss_spoof_blacksea` 终点 77.3m 未进 60m 门（仍 `safety_pass=true`、0 碰撞），如实披露。
+- 边界：测试环境为 Windows 非 RTOS + UDP loopback（未接物理 RS-422/IEC 61162/N2K 总线与硬件继电器看门狗），RTOS WCET、HIL 台架与实船海试未完成；船端接入不消除上文 3,600 随机分布 1.556% 碰撞率这一策略泛化差距。
 - FMEA 14 项与 Safety Case / ODD 规范：`reports/fmea_matrix.json`、`docs/SAFETY_CASE_AND_FMEA.md`、`docs/ODD_SPEC_AND_REAL_DATA_SPEC.md`。IMO MASS 2026 为非强制实施阶段、2032 为强制规则目标时间表，COLREGs/STCW 等现行义务不豁免。
 
 ### v6 测试与线上验证命令
@@ -333,5 +334,7 @@ node scripts/test_trainer_v6_gates.mjs            # 18 项 v6 晋升/迁移/OOD 
 node scripts/test_protocol_v6_metrics.mjs         # 20 项 OBB/NaN 守卫/SHA-256/FMEA
 node scripts/test_phase_b_odd_mmg_ukc.mjs         # 45 项 ODD/MMG/UKC/场景族/回放标定
 node scripts/verify_online_v6.mjs                 # 线上 USV-30 30 局 + 确定性 + 云地一致性
-(cd shipboard && cargo test --offline)            # 船载守护 Rust 单测
+(cd shipboard && cargo test --offline)            # 船载守护 Rust 单测（10/10）
+(cd shipboard && target/release/rsi_shipboard selftest --out ../reports/shipboard_selftest.json)  # 22/22 原生自测
+node scripts/test_shipboard_policy_bridge.mjs --set usv30  # USV-30 全 30 外部 shipboard 进程原生 PolicyBridge 闭环 E2E
 ```

@@ -124,30 +124,47 @@ export PATH="$HOME/.cargo/bin:$PATH"
 cargo build --release --offline
 cargo test --offline
 
-# 一键完整自测（含真实 UDP loopback 闭环、420 ms 控制线程阻塞注入看门狗触发、1 字节权重篡改拒载验证）
+# 一键完整自测（22 项：含原生 PolicyBridge 与 pol_mode=1 MLP 闭环、420 ms 阻塞看门狗、权重与 bridge_reset 篡改拒载）
 # 输出 JSON 实测报告到 reports/shipboard_selftest.json
 ./target/release/rsi_shipboard selftest --out ../reports/shipboard_selftest.json
 
-# 接入真实/模拟船载 NMEA 总线（UDP 收发）运行模式（模型包目录须含 manifest.txt + weights.bin）
+# 打包「原生 PolicyBridge 模型包」：把桥 reset 请求（含 policy/config/perception/origin/waypoints/no_go）连同其 SHA-256 写入包
+./target/release/rsi_shipboard pack \
+  --package /path/to/verified_policy_pkg \
+  --model-id rsi_policy_v6_bridge_native \
+  --reset /path/to/bridge_reset.json
+
+# 运行完整原生 PolicyBridge 闭环（默认 --policy 1；模型包须含 manifest.txt + weights.bin + bridge_reset.json）
 ./target/release/rsi_shipboard run \
-  --package /path/to/verified_model_pkg \
-  --model-id rsi_policy_v6_head \
+  --package /path/to/verified_policy_pkg \
+  --model-id rsi_policy_v6_bridge_native \
   --bind 0.0.0.0:19001 --peer 192.168.1.50:19000 \
-  --hz 20 --duration 3600 --setpoint 45
+  --hz 20 --duration 3600 --policy 1 --cruise 5.2
+
+# 仅做旧版 PD 安全底盘联调时显式指定 --policy 0（此时用普通 write_model_package 打包、无需 bridge_reset.json）
+./target/release/rsi_shipboard run \
+  --package /path/to/pd_pkg --model-id rsi_policy_v6_head \
+  --bind 0.0.0.0:19001 --peer 192.168.1.50:19000 \
+  --hz 20 --duration 3600 --policy 0 --setpoint 45
+
+# USV-30 全 30 外部独立 shipboard 进程 × 50 Hz RK4 物理 + 原始点迹 UDP 闭环端到端验证
+# 在仓库根目录执行：node scripts/test_shipboard_policy_bridge.mjs --set usv30
 ```
 
 模型包目录文件结构：
 - `weights.bin`：小端 `f32` 权重序列（须非空、4 字节对齐、全部有限且绝对值不超过 `max_abs_weight`）；
-- `manifest.txt`：键值对格式：
+- `bridge_reset.json`（策略模式必需）：完整桥 `reset` 请求 JSON（含训练策略块 `policy`、`config`、`perception`、`origin`、`waypoints`、`no_go`），由守护进程原生送入 `PolicyBridge` reset；
+- `manifest.txt`：键值对格式（`reset_file` 与 `reset_sha256` 必须成对出现才加载为策略模型包，缺任一则在策略模式下拒载）：
   ```text
-  model_id=rsi_policy_v6_head
+  model_id=rsi_policy_v6_bridge_native
   weights_file=weights.bin
   weights_sha256=<64位hex的weights.bin SHA-256>
   max_abs_weight=10.0
+  reset_file=bridge_reset.json
+  reset_sha256=<64位hex的bridge_reset.json SHA-256>
   ```
 
 **待 HIL / 实船验证项清单（本阶段软件自测未覆盖）**：
-- 目标船载实时控制器（如 NXP i.MX / x86 实时 Linux PREEMPT_RT / VxWorks）上的最坏执行时间（WCET）与最坏调度抖动；
+- 目标船载实时控制器（如 NXP i.MX / x86 实时 Linux PREEMPT_RT / VxWorks）上的最坏执行时间（WCET）与最坏调度抖动（原生 PolicyBridge 在 Windows loopback 实测前向均值约 1.1–3.0ms、USV-30 并发均值 1.698ms、单次最大 17.126ms，不能当作 RTOS WCET）；
 - 物理 RS-422 / IEC 61162-1 串行总线或经认证的 NMEA-2000 网络下的电磁干扰、断线、重连测试；
-- 硬件继电器级看门狗（独立安全 PLC 切断油门/舵机使能）的断链响应时间；
-- 与 `marine-autonomy` 完整策略/护盾推理集成后的端到端单拍耗时与实时性裕度。
+- 硬件继电器级看门狗（独立安全 PLC 切断油门/舵机使能）的断链响应时间。

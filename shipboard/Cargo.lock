@@ -3,5 +3,20 @@
 version = 4
 
 [[package]]
+name = "bridge_native_host"
+version = "0.1.0"
+dependencies = [
+ "marine-autonomy",
+]
+
+[[package]]
+name = "marine-autonomy"
+version = "0.1.0"
+
+[[package]]
 name = "rsi_shipboard"
 version = "0.1.0"
+dependencies = [
+ "bridge_native_host",
+ "marine-autonomy",
+]

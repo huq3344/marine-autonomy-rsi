@@ -96,20 +96,42 @@
 
 ---
 
-## 6. 阶段 D：原生船载守护、模型包校验、FMEA 与安全案（软件与本地实测完成，HIL/实船待做）
+## 6. 阶段 D：原生船载守护、完整 PolicyBridge 原生闭环、模型包校验、FMEA 与安全案（软件与本地实测完成，HIL/实船待做）
 
-- **`shipboard/` 纯 std Rust crate**（独立 `[workspace]`，零第三方依赖，不触碰上游 Cargo 工程）：
-  - `cargo test --offline` **8/8 通过**（含 NIST SHA-256 测试向量、单字节篡改拒绝、NMEA XOR 校验与坏句拦截、看门狗锁存与监督复位条件）；`cargo build --release --offline` **0 warning**。
-  - 二进制自测 `rsi_shipboard.exe selftest` **14/14 检查通过**（`reports/shipboard_selftest.json`）：
-    - 健康 20 Hz 环跑 15s（300 拍）：平均周期 50.001ms、p99 55.951ms、最大 58.208ms、标准差 1.309ms、超期 0 次；UDP NMEA RMC/HDT 闭环航向跟踪收敛（0 校验和错误）。
-    - 人为注入 **420ms** 控制线程阻塞：独立监督线程在 120ms 看门狗预算外约 **2ms** 触发应急停车（连发 `$PMRSI,...,mode=1`，`thrust=0`），`emergency_thrust_nonzero=0`，**failsafe 原子锁存**（控制线程恢复后仍只能输出应急模式），最大周期如实记录为 420.492ms、超期 1 次。
-    - 篡改权重文件 1 字节：SHA-256 常量时间比对拒绝闭环，**正常控制指令 0 包**，仅向对端发送应急停车报文。
+### 6.1 `shipboard` 已原生链接与云端完全相同的 `PolicyBridge` 代码（2026-12-28 完成）
+
+- **解决「船载端不跑训练策略，训练与执行脱节」短板**：`shipboard` 不再是原先单纯的权重参数化 PD 测试控制律（原 PD 律仅保留为 `--policy 0` 的安全底盘自测模式），而是把与线上 `bridge.wasm` **同一份源码** `wasm/src/lib.rs`（含 `PolicyBridge`、策略候选/MLP/GRU 前向、`TrackManager` 融合、`SimplexShield`、L0 禁航船体保护、终端包络与桥内航向/速度自动驾驶仪）**原生编译链接进 `rsi_shipboard.exe` 进程内闭环执行**。
+- **实现方式（不改动 wasm 二进制、不改上游 crate 元数据）**：
+  - 独立包装 crate `shipboard/bridge_host`（`bridge_native_host`）：以 `[lib] path = "../../wasm/src/lib.rs"` 把桥 `lib.rs` 直接作为 crate root 原生编译为 `rlib`（因此 `wasm/Cargo.toml` 无需加 `rlib`、crate 元数据哈希不变），并以 path 依赖只读链接 `marine-autonomy`；全链路 **纯 `std`、零 crates.io 第三方依赖**。
+  - `wasm/src/lib.rs` 末尾仅新增带 `#[cfg(not(target_arch = "wasm32"))]` 的 `native_bridge_reset` / `native_bridge_call`（`OnceLock<Mutex<()>>` 串行保护内部状态，共用 `dispatch_line`）。原生调用走 `dispatch_line` 不经过固定输入缓冲上限。已重编 `wasm32-unknown-unknown` 验证 `marine_wasm_bridge.wasm` 与 `src/bridge.wasm` **md5 精确一致：`6049d4bf0d3d5b3a0c4fa4e6249c441f`**。
+  - 模型包新增成对 `reset_file=bridge_reset.json` + `reset_sha256`（SHA-256 常量时间校验），包内保存完整 reset 配置（训练基因产出的 `policyBlockFromGene`、`fullLabConfig` 参数、`V6_PERCEPTION`、航线与禁航区）。闭环启动前先验哈希再 `native_bridge_reset`（`ok:false` 或缺字段一律拒载闭环、只发 mode=1 急停）。
+  - 控制回路：守护硬节拍 20 Hz，默认每 2 拍（10 Hz，`dt_s=0.1`）执行一次桥策略前向并取 `rudder_deg`/`thrust_pct` 经 `$PMRSI`（mode=0）输出；桥 `failsafe` 输出 mode=2（舵 0、推力 0），外部看门狗触发输出并锁存 mode=1（舵 0、推力 0）。**心跳 `last_hb` 在策略前向计算完成后才刷新**（记录完成时刻墙钟），因此神经网络前向阻塞同样会被看门狗抓停。
+  - 输入总线支持两类：UDP JSON `ship_obs`（本船导航 + 原始 `raw_plots` / `observations` + `link_ok` + `visibility_nm`，UDP 缓冲 64 KiB）或 NMEA RMC/HDT + **新增 RSA 舵角反馈（`$PMRSA`）**。调试中发现 NMEA-only 陪练最初不发舵角反馈，桥内自动驾驶仪舵机速率限制器读到舵角恒 0 导致转向过慢——补齐真实舵机 22°/s 限速与 RSA 反馈后闭环收敛正常（这本身验证了桥内物理速率限制器逻辑确实在船端生效）。
+
+### 6.2 守护二进制自测与 USV-30 外部进程端到端实测结果
+
+- **`cargo test --offline` 10/10 通过、`cargo build --release --offline` 0 warning、二进制 `selftest` 22/22 通过**（`reports/shipboard_selftest.json`，退出码 0）：
+  - 健康 20 Hz PD 底盘环 15 s：平均周期 50.001ms、p99 50.5ms、最大 50.561ms、超期 0；UDP NMEA 闭环正常。
+  - 人为注入 **420ms** 控制线程阻塞（预算 120ms）：独立看门狗在预算外 **2ms** 触发 mode=1 急停并锁存，恢复后 0 条 mode=0 指令，`emergency_thrust_nonzero=0`，如实记录 max interval 420.665ms 与 1 次超期。
+  - 篡改 `weights.bin` 1 字节、篡改 `bridge_reset.json` 1 字节：均拒绝闭环，`normal_mode_cmd_sent=0`，只发应急包。
+  - **原生 PolicyBridge（mode 0 冠军配置 + GRU）自测环**：120 次策略前向，平均 **1.284ms**、最大 **1.953ms**，`gru_loaded=true` 且 120/120 拍 `gru_enabled=true`，航向从初始 40° 向正北航点收敛到 **15.32°**，0 看门狗误触发。
+  - **原生 PPO TinyMLP 神经策略（`pol_mode=1`，非零 `z`）自测环**：`policy_probe` 直接前向校验通过，40 次策略前向平均 **1.082ms**、最大 **1.448ms**，正常闭环指令发出且看门狗未触发。
+- **USV-30 全 30 场景外部独立 `shipboard` 进程端到端闭环**（`node scripts/test_shipboard_policy_bridge.mjs --set usv30`，报告 `reports/shipboard_policy_bridge_e2e.json`）：
+  - **真实跨进程架构**：Node 端以 50 Hz RK4 推进 USV Sim Lab 物理 + `SensorSuite` + `RawPlotGenerator`（雷达/AIS/EO 原始点迹，带漏报/虚警/延迟/遮挡），每 0.1s 以 UDP `ship_obs` 发送**仅本船导航与原始点迹**给 30 个独立启动的 `rsi_shipboard.exe` 进程；守护进程内跑原生 `PolicyBridge` + `TrackManager` + `SimplexShield` + L0 + 自动驾驶仪，再经 UDP `$PMRSI` 返回舵角/推力指令（另有只读 `policy_telemetry` 供 VDR/离线打分）。决策层**绝不接触 `targets` 真值**（真值仅用于合成物理传感器信号与事后 50 Hz OBB 离线打分）。所有模型包在启动前预打包完成，避免串行打包挤占 2s 传感器看门狗启动窗口。
+  - **30 个并发进程在 142.0s 实时墙钟内全部跑完（30/30 `completed`）**，`bridge_build_id` 全部为 `bridge-v6-20261228-l0hull-cpa-ap9-final-default`（与线上完全一致）：
+    - **纯航次有效航次 `effective_voyage` = 26/27 = 96.30%**（在原生船载端跨过 ≥95% 生产门控；对比云端同步 WASM 为 27/27，`effective_voyage` 一致 29/30、`safety_pass` 一致 30/30）；
+    - **3/3 故障演练局 `effective_mission` 全部达标**（`fault_link_loss`、`acc_dali_blackout_bridge`、`fault_multi_sensor_blackout` 均触发 failsafe 且安全通过；它们按 v6 规则不计入纯航次分母）；
+    - **OBB 船体碰撞 0 局（0 碰撞步）、OBB 禁航越界 0 局（0 越界步）、`non_finite` 0 局、`safety_pass` 30/30、看门狗误触发 0 次、NMEA 校验错 0、`$PMRSI` 校验错 0、遥测序号倒退 0**；
+    - **策略前向实测耗时（36,400 次前向）**：全部 30 进程加权平均 **1.698ms/次**，单次最大 **17.126ms**（OS 调度尖峰，仍低于 50ms 控制拍预算）；20Hz 守护环最大 p99 间隔 **50.698ms**，最大单拍工作耗时 38.275ms，总超期 1 拍（非 RTOS Windows 上如实披露）；
+    - **唯一与云端不同的纯航次**：索引 21 `acc_gnss_spoof_blacksea`（GNSS 欺骗防御工况），船端终点距目标 **77.3m**（<60m 才算到达，末段船速降至 0.51m/s），云端同步基线为 27.0m。该差异来自 UDP 实时传输的采样相位/指令保持时延与同步内存 WASM 调用不同；该船仍保持 **0 碰撞、0 越界、`safety_pass=true`**，我们如实保留而不删改场景。
+    - **同窗口并发的神经策略 `pol_mode=1`（PPO-base + 冠军 `z` 向量 TinyMLP 前向 + GRU + SimplexShield）**：`colregs_head_on` 执行 1,075 次前向，平均 **1.462ms**、最大 **3.666ms**，`policy_mlp_probe_ok=true`、`safety_pass=true`、成功到达终点（距终点 **20.3m**），证明神经 MLP 权重前向本身也在船端实时闭环工作。
+  - **外部进程级安全验证**：PolicyBridge 模式下注入 420ms 控制线程卡死 → 看门狗在 120ms 预算外 **3ms** 急停并锁存，外部陪练收到 103 条 mode=1（推力 0）且之后 mode=0 指令 **0** 条；篡改策略 `bridge_reset.json` 1 字节 → 独立进程退出码 2 拒绝闭环、正常指令 0 条、线上仅见 mode=1 急停包。三项 E2E 附加测试与 USV-30 完整流程退出码 **0**。
 - **安全工程文档与 FMEA**：
   - `reports/fmea_matrix.json`：14 项失效模式，全部经脚本核验 `initial_rpn === S*O*D`。明确写明软件无法兜底的项目（如 FMEA-13 执行器本体失效只能靠硬件冗余/机械急停）。
-  - `docs/SAFETY_CASE_AND_FMEA.md`、`docs/ODD_SPEC_AND_REAL_DATA_SPEC.md`：GSN 式安全声明分解、L0 硬件 → shipboard → SimplexShield → 策略分层、CP95 统计常识（150 局 0 碰撞上界 1.977%，要把上界压到 1% 以下至少需 ≥299 局 0 碰撞）、实船 Z 形/回转/螺旋试验数据规范与防过拟合规程。
+  - `docs/SAFETY_CASE_AND_FMEA.md`、`docs/ODD_SPEC_AND_REAL_DATA_SPEC.md`：GSN 式安全声明分解、L0 硬件 → shipboard → SimplexShield → 策略分层、CP95 统计常识、实船试验数据规范（本次已同步原生 PolicyBridge 集成事实与证据数据）。
 - **明确边界（未做项绝不虚报）**：
-  - `shipboard` 当前控制律内部由已验证模型权重参数化 PD 增益，**尚未在原生守护里直接链接上游完整 `PolicyBridge`（MLP/GRU 推理前向）**；文档已给出链接路径，但实装联调未完成。
-  - 看门狗与节拍数据来自 **Windows 非实时 OS + UDP loopback**，不是实时操作系统（RTOS）或船载嵌入式控制器；HIL 硬件在环测试与实船海试均**未完成**。
+  - 原生接入解决的是「训练出的策略栈在船端守护进程里真正执行并受哈希/看门狗约束」，**不会自动治愈策略在广泛随机分布上的泛化碰撞率**（上文 3,600 随机局 56 次碰撞 1.556% 仍是策略训练本身未达标项）。
+  - 看门狗、闭环与节拍数据来自 **Windows 非实时 OS + UDP loopback**，不是实时操作系统（RTOS）或船载嵌入式控制器；未接物理 RS-422 / IEC 61162 / NMEA-2000 总线、未做双通道硬件看门狗继电器、HIL 台架与实船海试均**未完成**。
 
 ---
 
@@ -129,7 +151,8 @@
 | 训练器 v6 门控与迁移 | `node scripts/test_trainer_v6_gates.mjs` | 18/18 通过 |
 | v6 OBB 度量 / NaN 守卫 / SHA-256 / FMEA | `node scripts/test_protocol_v6_metrics.mjs` | 20/20 通过 |
 | 阶段 B（ODD/MMG/UKC/场景族/回放标定） | `node scripts/test_phase_b_odd_mmg_ukc.mjs` | 45/45 通过 |
-| 船载守护 Rust 单测与自测 | `cd shipboard && cargo test --offline` / `target/release/rsi_shipboard.exe selftest` | 8/8 单测；14/14 自测 |
+| 船载守护 Rust 单测与自测 | `cd shipboard && cargo test --offline` / `target/release/rsi_shipboard.exe selftest` | 10/10 单测；22/22 自测（含原生 PolicyBridge 与 MLP 环） |
+| 原生 PolicyBridge 外部进程 USV-30 E2E | `node scripts/test_shipboard_policy_bridge.mjs --set usv30` | 30/30 跑完，碰撞/越界 0，纯航次 26/27（96.3%），演练 3/3，策略前向均值 1.698ms；看门狗与篡改 E2E 均通过 |
 | 离线 USV-30 5 噪声原生并行 | `scripts/native_parallel_sim.mjs --mode usv30` | 150/150 完成，碰撞 0、纯航次 97.04% |
 | 线上 USV-30 / 确定性 / 云地一致性 | `node scripts/verify_online_v6.mjs` | 27/27 纯航次有效、确定性 4/4、云地 3/3 精确一致 |
 | 离线随机分布泛化 | `scripts/native_parallel_sim.mjs --mode random --episodes 3600 ...` | 3,600/3,600 完成，**碰撞 56 局（1.556%）未达标** |
@@ -139,6 +162,6 @@
 ## 9. 若要继续逼近「生产级」，后续必须完成的硬路径
 
 1. **针对广泛随机碰撞的机理归因与再训练**：从 3,600 局随机碰撞样例（尤其 `R9_mmg_mismatch`、`R2_colregs_single`）中提取硬例分布，扩大 `cw[12]`/候选策略训练规模与域随机化覆盖（船长 MMG 失配、传感器噪声/虚警/漏警联合分布），先在不降有效航次门控的前提下把随机分布碰撞率降到接近 0，再跑 ≥5–10 万局 0 碰撞正式验收并报告 CP95 上界。
-2. **原生 `shipboard` 接入完整 `PolicyBridge`**：将上游 `marine-autonomy` 策略网络推理（含 GRU 状态与 SimplexShield 调用）直接链接进原生守护进程控制环，做全链路时延/抖动基准测试；迁移到 RTOS/船载硬件与双通道看门狗，完成 HIL 故障注入矩阵。
+2. **原生 `shipboard` 迁移至目标船载硬件与 HIL**：`PolicyBridge`（含 GRU/MLP、TrackManager、SimplexShield、L0 与桥内自动驾驶仪）已原生链接进守护进程并完成 USV-30 全 30 场景外部进程 E2E（纯航次 96.3%、0 碰撞/0 越界）；下一步是在目标 RTOS / PREEMPT_RT 船载控制器上做 WCET 与最坏抖动验证、接入物理 RS-422/N2K 总线与双通道硬件看门狗继电器、完成 HIL 故障注入矩阵。
 3. **真实数据闭环**：导入实船 Z 形/回转试验 CSV 做留出辨识并替换先验 `provenance`；导入真实雷达点迹/AIS/NMEA 录制文件回放标定 TrackManager 参数；接入官方 ECDIS S-57/S-101 海图水深并做船级社认可的数据源合规审查。
 4. **云套餐与容量规划**：当前 Cloudflare Free 套餐对无状态 Worker CPU 突发极敏感，虽已用独立预览 DO 绕过，长期正式商用服务应升级 Workers Paid 并按需设置 `cpu_ms`、将训练/评估负载拆分至多实例队列。

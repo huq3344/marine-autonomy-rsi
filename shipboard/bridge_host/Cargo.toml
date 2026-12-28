@@ -1,0 +1,14 @@
+[package]
+name = "bridge_native_host"
+version = "0.1.0"
+edition = "2021"
+description = "Native rlib wrapper compiling the exact wasm/src/lib.rs PolicyBridge/TrackManager source in-process for shipboard"
+
+# Built under shipboard's standalone workspace; never touches upstream Cargo files.
+
+[lib]
+name = "bridge_native_host"
+path = "../../wasm/src/lib.rs"
+
+[dependencies]
+marine-autonomy = { path = "../../../openpilot-1.0/marine-autonomy" }

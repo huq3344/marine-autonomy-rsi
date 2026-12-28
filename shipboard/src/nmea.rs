@@ -51,6 +51,21 @@ pub fn parse_hdt(s: &str) -> Option<f64> {
     f[1].parse::<f64>().ok().map(norm_deg)
 }
 
+/// NMEA 0183 RSA (Rudder Sensor Angle): $--RSA,angle_deg,status*HH; positive = starboard.
+pub fn encode_rsa(rudder_deg: f64, status_ok: bool) -> String {
+    wrap_sentence(&format!("PMRSA,{:.2},{}", rudder_deg.clamp(-45.0, 45.0), if status_ok { "A" } else { "V" }))
+}
+
+pub fn parse_rsa(s: &str) -> Option<f64> {
+    if !validate_sentence(s) { return None; }
+    let body = s.trim().split('*').next()?;
+    let f: Vec<&str> = body[1..].split(',').collect();
+    if f.len() < 3 || !f[0].ends_with("RSA") || f[2] != "A" { return None; }
+    let v: f64 = f[1].parse().ok()?;
+    if !v.is_finite() || v.abs() > 60.0 { return None; }
+    Some(v)
+}
+
 fn parse_dm_latlon(dm: &str, hemi: &str, is_lat: bool) -> Option<f64> {
     if dm.len() < 7 { return None; }
     let split_at = if is_lat { 2 } else { 3 };
@@ -129,5 +144,13 @@ mod tests {
         let c = encode_actuator_cmd(-12.34, 56.7, 0, 99);
         let p = parse_actuator_cmd(&c).unwrap();
         assert!((p.rudder_deg - -12.34).abs() < 1e-6 && (p.thrust_pct - 56.7).abs() < 1e-6 && p.mode == 0 && p.seq == 99);
+    }
+    #[test]
+    fn rsa_rudder_feedback_roundtrip_and_reject_bad() {
+        let s = encode_rsa(-18.25, true);
+        assert!(validate_sentence(&s), "{}", s);
+        assert!((parse_rsa(&s).unwrap() - -18.25).abs() < 1e-6);
+        assert!(parse_rsa(&encode_rsa(12.0, false)).is_none());
+        assert!(parse_rsa("$PMRSA,12.00,A*00").is_none());
     }
 }

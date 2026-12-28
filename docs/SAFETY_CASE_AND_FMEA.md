@@ -37,7 +37,7 @@
 - **证据 E3**：`#idx21` 在修复后终点误差消除，全部 5 个独立噪声种子下 USV-30 碰撞 0 局且纯航次有效完成率 ≥96.3%（各子批 26/27 或 27/27）。
 
 ### 目标 SG-4：模型包完整性与供应链防篡改
-- **论据 S4.1**：船载原生守护进程在开启闭环前必须先读取 `manifest.txt` 与 `weights.bin`，用纯 Rust `std` 实现的 FIPS 180-4 SHA-256（`shipboard/src/sha256.rs`）做常量时间比对，并检查权重有限性与幅值上限。任何 1 字节篡改都会拒绝加载并触发失效安全。
+- **论据 S4.1**：船载原生守护进程在开启闭环前必须先读取 `manifest.txt` 与 `weights.bin`（以及 PolicyBridge 模式必需的 `bridge_reset.json` 与 `reset_sha256`），用纯 Rust `std` 实现的 FIPS 180-4 SHA-256（`shipboard/src/sha256.rs`）做常量时间比对，并检查权重有限性与幅值上限；策略模式下还须 `native_bridge_reset` 返回 `ok:true` 才允许进入闭环。任何 1 字节篡改都会拒绝加载并触发失效安全。
 - **证据 E4**（来自 `reports/shipboard_selftest.json`，真实运行二进制实测）：
   - NIST SHA-256 测试向量（空串、`abc`、56 字节标准向量、100 万个 `'a'`）全部精确匹配；
   - 翻转 `weights.bin` 中 **1 个字节**后，离线加载返回 `HashMismatch`，完整守护进程拒绝闭环，`normal_mode_cmd_sent = 0`，且仅向 UDP 对端发送 mode=1（推力 0）的安全停车报文。
@@ -45,8 +45,8 @@
 ### 目标 SG-5：控制循环失能与看门狗应急停车
 - **论据 S5.1**：`shipboard/` 的控制循环跑在独立线程上按绝对截止时刻推进（无周期漂移累积），而**看门狗监督线程独立运行（5 ms 轮询）**——即使控制线程完全阻塞/死锁，监督线程依然能检测心跳超时并**直接通过 UDP socket 发送 NMEA 应急停车帧**（`$PMRSI,rudder,thrust,1,seq*HH`），同时锁存 `failsafe` 标志，后续控制线程即使恢复也只能输出 mode=1 应急指令，直到满足监督复位条件。
 - **证据 E5**（`reports/shipboard_selftest.json` 实测）：
-  - 健康环 20 Hz 运行 15 s（300 周期）：平均周期 50.001 ms，标准差约 1.3 ms，deadline miss = 0；UDP 航向闭环使初始 -15° 航向向目标 +35° 收敛（15 s 内收敛至约 +24.5°，误差减少约 79%），0 条 NMEA 校验和错误。
-  - 故障注入环：在 t=1.5 s 人为让控制线程阻塞 **420 ms**（心跳预算 120 ms），监督线程在预算外约 **2 ms** 内触发看门狗，模拟船端通过真实 UDP 收到数十条 mode=1、thrust=0 应急指令（`emergency_thrust_nonzero = 0`），且阻塞结束后安全态持续锁存；周期统计如实记录到 420 ms 的最大周期与 1 次超期。
+  - 健康环 20 Hz 运行 15 s（300 周期）：平均周期 50.001 ms，标准差 0.235 ms，p99 50.5 ms，deadline miss = 0；UDP 航向闭环使初始 -15° 航向向目标 +35° 收敛至 22.34°，0 条 NMEA 校验和错误。
+  - 故障注入环：在 t=1.5 s 人为让控制线程阻塞 **420 ms**（心跳预算 120 ms），监督线程在预算外 **2 ms** 内触发看门狗，模拟船端通过真实 UDP 收到数十条 mode=1、thrust=0 应急指令（`emergency_thrust_nonzero = 0`），且阻塞结束后安全态持续锁存；周期统计如实记录到最大周期 420.665 ms 与 1 次超期。PolicyBridge 模式外部独立进程注入同样故障亦在预算外 3 ms 触发并锁存。
 - **局限 A3**：上述数据来自非实时操作系统（Windows 10/11 桌面内核）的普通进程线程与 UDP loopback。在非 RTOS 高负载下调度抖动不可保证，不能替代目标船载硬件上的硬实时验证（待 HIL / 船载硬件验证）。
 
 ### 目标 SG-6：协议与度量防退化、防过拟合晋升
@@ -76,9 +76,9 @@
   mode 0 默认基因（基线）或受 OOD 非劣门控晋升的 cw/z 策略，绝不允许绕过 L0/L1 直驱执行器
 ```
 
-> **当前集成边界如实说明**：`shipboard/` 当前版本内部的正常控制律是一个由“已通过 SHA-256 校验的模型包权重参数化增益”的航向 PD 控制器（用于验证模型哈希门确实位于控制路径上、UDP NMEA 闭环、看门狗、急停与节拍抖动），**尚未在原生 Rust 守护进程内直接链接上游 `marine-autonomy` 的 `PolicyBridge`/`SimplexShield` 推理**。接入完整决策链的两条工程路径：
-> 1. 在目标 Linux 船载机上将 `marine-autonomy` 作为 Rust path 依赖链接进 `shipboard`（替换 `heading_control_rudder` 调用点，输入来自同一 NMEA/雷达总线）；
-> 2. 由 `shipboard` 通过本机 Unix domain socket / 共享内存向已有 WASM/原生决策进程发送请求并强制 120 ms 超时，超时即由独立监督线程切应急停车。两条路径的硬件时延都**待 HIL 实测**。
+> **当前集成状态（2026-12-28 已落地）**：`shipboard/` 默认策略模式（`--policy 1`）已通过包装 crate `shipboard/bridge_host` 把与线上 WASM **同一份 `wasm/src/lib.rs` 源码**原生编译链接进守护进程，闭环输出直接取桥内 `PolicyBridge`（策略前向含 GRU/MLP/候选代价权重、`TrackManager` 融合、`SimplexShield`、L0 禁航船体保护与桥内自动驾驶仪）的 `rudder_deg`/`thrust_pct`，不再使用 PD 测试控制律（原权重参数化 PD 仅保留于 `--policy 0` 底盘自测）。输入支持 NMEA RMC/HDT + RSA 舵角反馈或 UDP `ship_obs` 原始雷达/AIS/EO 点迹（决策只消费原始点迹经 Rust `TrackManager` 融合后的航迹，不吃目标真值）。
+> - **软件闭环证据**：二进制 `selftest` **22/22** 通过（`reports/shipboard_selftest.json`）；全 USV-30 30 个场景在 30 个独立 `rsi_shipboard.exe` 外部进程上经 50 Hz RK4 物理 + 原始点迹 UDP 闭环跑完（`reports/shipboard_policy_bridge_e2e.json`）：纯航次有效完成 **26/27 = 96.3%**、OBB 碰撞/越界 **0**、`safety_pass` **30/30**、策略前向加权均值 **1.698ms**；PolicyBridge 模式下 420ms 控制卡死触发看门狗急停并锁存、`bridge_reset.json` 单字节篡改拒载均在独立进程实测通过。
+> - **仍待 HIL/实船验证的边界**：上述推理与闭环时延测自非实时 Windows + UDP loopback（OS 调度尖峰单次最大 17.126ms），尚不能替代目标 RTOS/PREEMPT_RT 硬件上的 WCET 保证；物理 RS-422/IEC 61162/N2K 总线、硬件安全继电器看门狗与船级社台架验证均待完成。
 
 ---
 

@@ -8,6 +8,8 @@ description = "Native shipboard hard-beat control daemon prototype: periodic loo
 [workspace]
 
 [dependencies]
+bridge_native_host = { path = "bridge_host" }
+marine-autonomy = { path = "../../openpilot-1.0/marine-autonomy" }
 
 [profile.release]
 opt-level = 3
