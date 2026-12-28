@@ -1,12 +1,12 @@
 {
-  "updated_at": "2026-12-28T10:32:08.996Z",
+  "updated_at": "2026-12-28T10:35:37.983Z",
   "source": "cloudflare-durable-object-rsi",
   "architecture": "USV Sim Lab native RK4 (50Hz) + SensorSuite (TS) × marine-autonomy WASM (NDJSON in-memory bridge, TCP-equivalent)",
   "anti_cheat": "Decision layer consumes SensorObservation-derived fields only; truth used solely for metrics and NED/WGS84 conversion.",
   "generation": 17,
   "gen_completed": 16,
-  "total_episodes": 39330,
-  "sim_hours": 1485.27,
+  "total_episodes": 39414,
+  "sim_hours": 1488.48,
   "mut_scale": 0.2084,
   "hard_archive_size": 160,
   "last_generation_promoted": false,
@@ -267,95 +267,7 @@
     "candidates": []
   },
   "cross_hull_train_mix": "20% of training slots (shared across all candidates) inject 12m/18m/26m identified Nomoto KT hulls; blind & USV-30 fixed on 6.5m reference hull",
-  "validation_last_draw": [
-    {
-      "label": "champion",
-      "summary": {
-        "n": 200,
-        "safety_pass": 179,
-        "strict_all": 179,
-        "final_wp_reached": 191,
-        "strict_goal": 172,
-        "native_pass": 185,
-        "collisions_episodes": 4,
-        "fence_episodes": 1,
-        "effective_voyage": 0,
-        "effective_mission": 0,
-        "voyage_eligible": 0,
-        "voyage_completion_rate": 0,
-        "effective_mission_rate": 0,
-        "mean_low_speed_frac": 0,
-        "mean_min_hull_gap_m": 0,
-        "v6Score": 182.975,
-        "mean_max_xte_m": 0,
-        "mean_min_range_m": 0,
-        "mean_reward": 104.25,
-        "valScore": 182.975,
-        "fail_codes": {
-          "strict": 19,
-          "goal": 9
-        }
-      }
-    },
-    {
-      "label": "challenger_1_blind",
-      "summary": {
-        "n": 200,
-        "safety_pass": 184,
-        "strict_all": 184,
-        "final_wp_reached": 189,
-        "strict_goal": 177,
-        "native_pass": 190,
-        "collisions_episodes": 2,
-        "fence_episodes": 2,
-        "effective_voyage": 0,
-        "effective_mission": 0,
-        "voyage_eligible": 0,
-        "voyage_completion_rate": 0,
-        "effective_mission_rate": 0,
-        "mean_low_speed_frac": 0,
-        "mean_min_hull_gap_m": 0,
-        "v6Score": 187.575,
-        "mean_max_xte_m": 0,
-        "mean_min_range_m": 0,
-        "mean_reward": 108,
-        "valScore": 187.575,
-        "fail_codes": {
-          "goal": 11,
-          "strict": 12
-        }
-      }
-    },
-    {
-      "label": "challenger_2_blind",
-      "summary": {
-        "n": 200,
-        "safety_pass": 181,
-        "strict_all": 180,
-        "final_wp_reached": 191,
-        "strict_goal": 172,
-        "native_pass": 190,
-        "collisions_episodes": 3,
-        "fence_episodes": 1,
-        "effective_voyage": 0,
-        "effective_mission": 0,
-        "voyage_eligible": 0,
-        "voyage_completion_rate": 0,
-        "effective_mission_rate": 0,
-        "mean_low_speed_frac": 0,
-        "mean_min_hull_gap_m": 0,
-        "v6Score": 184.225,
-        "mean_max_xte_m": 0,
-        "mean_min_range_m": 0,
-        "mean_reward": 105.75,
-        "valScore": 184.225,
-        "fail_codes": {
-          "goal": 9,
-          "strict": 19
-        }
-      }
-    }
-  ],
+  "validation_last_draw": [],
   "last_blind_gate": {
     "blind_n": 200,
     "core_n": 60,
@@ -483,5 +395,5 @@
       "goal": 3
     }
   },
-  "last_sync_reason": "auto-sync"
+  "last_sync_reason": "manual-sync"
 }
