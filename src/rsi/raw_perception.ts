@@ -32,6 +32,11 @@ export interface PerceptionConfig {
   gate_m?: number;
   max_age_ms?: number;
   vel_window_ms?: number;
+  /** Bridge ARPA track confirmation hits required for non-AIS tracks (default 3). */
+  confirm_hits?: number;
+  /** Max coast time in ms for non-AIS tracks since last plot hit (default 6500). */
+  non_ais_coast_ms?: number;
+  non_ais_max_sog_ms?: number;
   scan_period_s?: number;
   pipeline_delay_s?: number;
   false_per_scan?: number;
@@ -59,6 +64,11 @@ export const DEFAULT_PERCEPTION: Required<PerceptionConfig> = {
 
 /** Protocol v5 training/blind perception: raw radar + COLREGs vision_v2 + AIS plots fused by Rust TrackManager. */
 export const TRAIN_PERCEPTION: PerceptionConfig = { ...DEFAULT_PERCEPTION, enabled: true, mode: 'raw_plots', vision_v2_enabled: true };
+/**
+ * Protocol v6 perception: TrackManager gate 70 m + bridge ARPA confirmation (3 hits for non-AIS, 6.5 s coast cap,
+ * pairwise-median velocity & consensus position) — verified USV-30 seed 0 27/27, 5-noise 131/135 (97.0%), 0 OBB collision/fence.
+ */
+export const V6_PERCEPTION: PerceptionConfig = { ...TRAIN_PERCEPTION, gate_m: 70, max_age_ms: 20_000, vel_window_ms: 10_000, confirm_hits: 3, non_ais_coast_ms: 6_500 };
 
 function normDeg(d: number): number { return ((d % 360) + 360) % 360; }
 function wrapRad(r: number): number { return Math.atan2(Math.sin(r), Math.cos(r)); }

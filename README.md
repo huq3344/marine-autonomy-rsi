@@ -4,9 +4,13 @@
 
 ## 线上已部署实例（持续 7×24 自动迭代中）
 
+> **当前活跃协议：v6**（`protocol_version = 6`，OBB 碰撞/越界真值、USV-30 纯航次有效完成率 ≥95% 硬门控、桥版本绑定缓存、滚动 OOD 非劣门控、MMG/UKC/回放工具链与原生船载守护 crate）。当前生产级可用性结论与未完成边界详见 [`docs/PRODUCTION_READINESS_V6.md`](docs/PRODUCTION_READINESS_V6.md)。
+
 - **前端（Cloudflare Pages）**：https://marine-autonomy-rsi.pages.dev/
   - 默认通过同源 Pages Function `/api/*`（`functions/api/[[path]].js`）在 Cloudflare 内网转发到 Worker —— 即使客户端网络无法直连 `*.workers.dev` 也可完整使用所有功能。
-- **Worker API**：https://marine-autonomy-rsi.huq3333-hotmail.workers.dev （`RsiTrainer` Durable Object：`global-rsi-trainer`）
+  - **「API 网关」输入框建议留空**：同源 Pages 网关不可达时会自动回退 `https://marine-autonomy-rsi.pages.dev`（CORS 开放），并自动清除本地缓存的旧 `workers.dev` 失效地址；直接本地双击打开 `pages/index.html`（`file://`）也会自动连接线上 Pages 网关。
+  - `/api/preview` 仿真在独立预览 DO 实例（`preview-episode-runner`）内执行，与训练主实例隔离，避免 Cloudflare Free 套餐无状态 Worker 的 CPU 突发抢占（Error 1102）及训练 DO 排队。
+- **Worker API**：https://marine-autonomy-rsi.huq3333-hotmail.workers.dev （`RsiTrainer` Durable Object：训练实例 `global-rsi-trainer`，预览实例 `preview-episode-runner`）
 - **参数与经验自动归档**：本仓库 `rsi/champion_config.json`、`rsi/history.json`、`rsi/EXPERIENCE.md`（每次晋升自动原子提交；无晋升时每满 4 代检查点提交；前端「立即同步 GitHub」可随时手动提交）。
 
 ## 架构
@@ -22,18 +26,18 @@
 ┌──────────────────────────────────▼───────────────────────────────────────┐
 │ Cloudflare Worker (`src/worker.ts`)                                       │
 │  - `/api/status|start|pause|config|inject|sync|reset-champion` → DO        │
-│  - `/api/preview` → Worker 内同步实例化 WASM，v6 基线与冠军各跑 1 局对比     │
+│  - `/api/preview` → 转发给独立预览 DO 实例跑 v6 感知与 OBB 指标对比          │
 └──────────────────────────────────┬───────────────────────────────────────┘
                                    │ Durable Object binding (`TRAINER`)
 ┌──────────────────────────────────▼───────────────────────────────────────┐
 │ `RsiTrainer` Durable Object (`src/trainer.ts`) — SQLite 持久化 + Alarm     │
-│  - 每次 alarm 跑时间盒/局数双上限的小分片，每局结束即 checkpoint             │
-│  - 状态机（协议 v2）：prepare（含 USV-30 末航点失败专项硬例池）→ train      │
-│           → blind（固定 200 局密封盲测：incumbent/pre/final 配对评估）        │
-│           → usv30（现任与候选同题硬门槛）→ finalize → 下一轮                │
-│  - 晋升硬门控（`src/rsi/blind_bench.ts`）：                                │
-│      ① 盲测配对净收益显著：bootstrap 95% CI 下界 > 0，或净增到港 ≥ 3 且族安全不退化 │
-│      ② USV-30 safety_pass / strict_all 不下降，且末航点 final_wp_reached ≥ 现任 │
+│  - 每次 alarm 跑时间盒(≤11s)/局数双上限的小分片，每局结束即 checkpoint       │
+│  - 状态机（协议 v6）：prepare → train → blind（封存盲测同代码 CRN 配对）      │
+│           → usv30（现任与候选同题硬门槛）→ ood（滚动外分布非劣）→ finalize    │
+│  - 晋升硬门控（`src/trainer.ts` + `src/rsi/v6_metrics.ts`）：               │
+│      ① 盲测配对净收益显著且不劣化（`blind_bench.ts` 封存未改）               │
+│      ② USV-30 纯航次(27局)有效航次完成率 ≥95%，safety/碰撞/越界不劣于现任     │
+│      ③ 滚动新种子/新噪声 OOD 配对碰撞、越界不增且有效任务完成与效用非劣        │
 │  - 课程权重（短板族加权）+ 硬例档案变异 + 精英池交叉/差分进化 + mutScale 自适应│
 │  - GitHub Git Data API 单次原子 commit 更新 rsi/*.json 与 rsi/EXPERIENCE.md │
 └───────────┬─────────────────────────────────────┬─────────────────────────┘
@@ -296,3 +300,38 @@ node scripts/test_vlm_odd.mjs            # 本地 mock 云端 API 测 0.1~0.5 Hz
 6. **回归与验证脚本**：
    - `node scripts/test_live3d_navigation.mjs`：真实 `Live3D` + WASM 桥端到端验证 WP0 捕获推进、护栏不常锁舵、自动折返航段、碰撞 critical 警报/分离复位/再碰撞计数。
    - `node scripts/test_live3d_ui_e2e.mjs`：本地真实 `Live3D` + WebSocket 推送至 Chromium 浏览器 UI 的全链路测试（先 `node scripts/build_supervisor.mjs`），验证浏览器内航点推进、红色闪烁碰撞横幅、碰撞卡片与声音开关、分离消除、0 页面错误。
+
+---
+
+## 协议 v6：生产级度量正本清源与 A/B/C/D 工程扩展（2026-12-28 已上线）
+
+完整实测数据与未完成边界清单见 [`docs/PRODUCTION_READINESS_V6.md`](docs/PRODUCTION_READINESS_V6.md)。
+
+### A. 碰撞/越界真值与配对门控
+- 50 Hz OBB（有向包围盒）碰撞与船体越界真值：`hull_contact_steps`、`fence_breach_steps`、`min_hull_signed_clearance_m`；分级船体对船体 CPA；`non_finite_steps` 非有限物理量 fail-closed 保护。
+- `geneKey` 混入 `bridge_build_id`；晋升要求 27 个纯航次 `effective_voyage` ≥95%（至少 26/27），3 个故障演练局看 `effective_mission` 并触发 failsafe；滚动 OOD 非劣门控。
+- 线上 USV-30 实测（当前冠军基因 + `V6_PERCEPTION`）：纯航次 **27/27（100%）** 有效完成、总有效任务 30/30、`safety_pass` 30/30、OBB 碰撞 0、越界 0；同代码复跑确定性一致、云端与本地 `runEpisode` 逐字段精确一致（`reports/online_v6_usv30_verification.json`）。
+
+### B. ODD / MMG / UKC / 规则场景族 / 回放标定
+- `src/rsi/odd_profile.ts`（UKC/风/浪/能见度/定位质量 ODD）、`src/rsi/mmg_model.ts`（标准 prime-II MMG 3-DOF 缩放）、`src/rsi/hull_id.ts`（CSV/JSON 导入、低激励拒绝、留出验证、诚实 `provenance` 标签——合成数据不可标为真实海试辨识）、`src/rsi/sea_lane_gen.ts`（UKC 转禁航与 Rule 9/10/19 三族）、`src/rsi/sensor_replay.ts`（raw_plots/NMEA 回放与 TrackManager 参数网格标定，参考真值绝不送入桥）。
+- 内置 MMG 系数为工程先验非实船辨识；回放标定当前使用合成夹具，真实海试 CSV、真实雷达/AIS/NMEA 录制与官方 ECDIS S-57/S-101 海图属于待外部数据项。
+
+### C. 直接策略 `cw[12]` 与多核大规模仿真（重要差距披露）
+- 直接学习 `cw[12]`（mode 4/5）有效性检验见 `reports/es_direct_policy_check.json`；多核原生并行仿真输出 Wilson 与 Clopper-Pearson 置信区间及诚实的 `planned/completed` 计数。
+- **3,600 局广泛随机场景实测**（`reports/native_random_3600.json`，3,600/3,600 跑完）：**OBB 碰撞 56 局（1.556%，CP95 上界 2.088%）**、越界 9 局、纯航次有效完成 88.89%。**尚未达到 5–10 万局 0 碰撞目标，也不能声称已具备脱离安全员的全自主商用能力。**
+
+### D. 原生船载守护与安全案
+- `shipboard/` 独立纯 `std` Rust crate（独立 `[workspace]`，零外部依赖）：绝对截止硬节拍与抖动统计、独立监督线程看门狗（超时发 `$PMRSI` mode=1/thrust=0 应急停车并原子锁存）、SHA-256 模型包常量时间校验防篡改、UDP NMEA 0183 闭环。
+- 实测：8/8 单测、二进制自测 14/14 通过（20 Hz 健康环 p99 55.951ms/超期 0；注入 420ms 阻塞时看门狗在预算外约 2ms 触发急停并锁存；篡改 1 字节拒载且正常指令 0 包）。
+- 边界：守护进程当前内部为权重参数化 PD 控制律，尚未直接链接完整 `PolicyBridge`；测试环境为 Windows 非 RTOS + loopback UDP，HIL 与实船试验未完成。
+- FMEA 14 项与 Safety Case / ODD 规范：`reports/fmea_matrix.json`、`docs/SAFETY_CASE_AND_FMEA.md`、`docs/ODD_SPEC_AND_REAL_DATA_SPEC.md`。IMO MASS 2026 为非强制实施阶段、2032 为强制规则目标时间表，COLREGs/STCW 等现行义务不豁免。
+
+### v6 测试与线上验证命令
+```bash
+node scripts/test_protocol_v5.mjs                 # 22 项（含 blind_bench.ts 封存断言）
+node scripts/test_trainer_v6_gates.mjs            # 18 项 v6 晋升/迁移/OOD 门控
+node scripts/test_protocol_v6_metrics.mjs         # 20 项 OBB/NaN 守卫/SHA-256/FMEA
+node scripts/test_phase_b_odd_mmg_ukc.mjs         # 45 项 ODD/MMG/UKC/场景族/回放标定
+node scripts/verify_online_v6.mjs                 # 线上 USV-30 30 局 + 确定性 + 云地一致性
+(cd shipboard && cargo test --offline)            # 船载守护 Rust 单测
+```

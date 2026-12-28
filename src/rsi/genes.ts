@@ -53,10 +53,24 @@ export const GENE_KEYS = Object.keys(GENE_BOUNDS);
 // Step 2: policy + Simplex shield genome fields (kept separate from LabConfig keys so
 // `fullLabConfig` stays a pure 16-parameter LabConfig while whole candidates carry policy).
 export const POLICY_GENE_BOUNDS: Record<string, [number, number]> = {
-  pol_mode: [0, 1], // 0 = explicit candidate cost weights, 1 = context cost-weight PolicyModel MLP
+  // Protocol v6 policy modes:
+  //   0 = unified explicit candidate scorer (+ cost_scale), cw/pz independent of MLP;
+  //   1 = PPO-pretrained PolicyModel::Weight MLP modulating candidate cost;
+  //   2 = bounded (heading_offset, speed) MLP action policy (24-dim ES subspace on weights);
+  //   3 = upstream PolicyModel::Cand candidate scorer MLP (24-dim ES subspace);
+  //   4 = DIRECT 1-to-1 candidate feature scorer (cw0..11 directly add feature coefficients, no random projection);
+  //   5 = DIRECT 1-to-1 bounded (heading_offset, speed_frac) policy (cw0..11 direct coefficients).
+  // All modes remain inside SimplexShield + bridge L0 hull guard + physical failsafe hard constraints.
+  pol_mode: [0, 5],
   pz0: [-2.4, 2.4], pz1: [-2.4, 2.4], pz2: [-2.4, 2.4], pz3: [-2.4, 2.4],
   pz4: [-2.4, 2.4], pz5: [-2.4, 2.4], pz6: [-2.4, 2.4], pz7: [-2.4, 2.4],
   pz8: [-2.4, 2.4], pz9: [-2.4, 2.4], pz10: [-2.4, 2.4], pz11: [-2.4, 2.4],
+  pz12: [-2.4, 2.4], pz13: [-2.4, 2.4], pz14: [-2.4, 2.4], pz15: [-2.4, 2.4],
+  pz16: [-2.4, 2.4], pz17: [-2.4, 2.4], pz18: [-2.4, 2.4], pz19: [-2.4, 2.4],
+  pz20: [-2.4, 2.4], pz21: [-2.4, 2.4], pz22: [-2.4, 2.4], pz23: [-2.4, 2.4],
+  cw0: [-2.4, 2.4], cw1: [-2.4, 2.4], cw2: [-2.4, 2.4], cw3: [-2.4, 2.4],
+  cw4: [-2.4, 2.4], cw5: [-2.4, 2.4], cw6: [-2.4, 2.4], cw7: [-2.4, 2.4],
+  cw8: [-2.4, 2.4], cw9: [-2.4, 2.4], cw10: [-2.4, 2.4], cw11: [-2.4, 2.4],
   pw0: [0.35, 2.8], pw1: [0.35, 2.8], pw2: [0.35, 2.8], pw3: [0.35, 2.8],
   shield_min_cpa_m: [32, 95],
   shield_hold_ms: [4000, 20000],
@@ -64,17 +78,21 @@ export const POLICY_GENE_BOUNDS: Record<string, [number, number]> = {
 };
 export const POLICY_GENE_KEYS = Object.keys(POLICY_GENE_BOUNDS);
 export const POLICY_INT_KEYS = new Set(['pol_mode', 'pol_replan_every']);
+export const ES_Z_DIM = 24;
+export const DIRECT_CW_DIM = 12;
 
 export function defaultPolicyGeneFields(): Record<string, number> {
-  const out: Record<string, number> = { pol_mode: 1, shield_min_cpa_m: 45, shield_hold_ms: 8000, pol_replan_every: 2 };
-  for (let k = 0; k < 12; k++) out[`pz${k}`] = 0;
+  // Validated USV-30 seed point: mode 0, shield CPA 40 m, hold 4 s -> 27/27 pure voyages, 0 hull contacts, 0 fence.
+  const out: Record<string, number> = { pol_mode: 0, shield_min_cpa_m: 35, shield_hold_ms: 4000, pol_replan_every: 2 };
+  for (let k = 0; k < ES_Z_DIM; k++) out[`pz${k}`] = 0;
+  for (let k = 0; k < DIRECT_CW_DIM; k++) out[`cw${k}`] = 0;
   for (let k = 0; k < 4; k++) out[`pw${k}`] = 1;
   return out;
 }
 
-/** Exact PPO-pretrained policy point inside subspace ES (z = 0, cost multipliers = 1). */
+/** Exact PPO-pretrained policy point inside subspace ES (z = 0, cost multipliers = 1), reference only. */
 export function ppoOriginPolicyFields(): Record<string, number> {
-  return { ...defaultPolicyGeneFields(), pol_mode: 1 };
+  return { ...defaultPolicyGeneFields(), pol_mode: 1, shield_min_cpa_m: 45, shield_hold_ms: 8000 };
 }
 
 export function clampPolicyKey(k: string, v: number): number {
@@ -92,7 +110,9 @@ export function policyBlockFromGene(
   const def = defaultPolicyGeneFields();
   const mode = clampPolicyKey('pol_mode', Number(gene.pol_mode ?? def.pol_mode));
   const z: number[] = [];
-  for (let k = 0; k < 12; k++) z.push(clampPolicyKey(`pz${k}`, Number(gene[`pz${k}`] ?? def[`pz${k}`])));
+  for (let k = 0; k < ES_Z_DIM; k++) z.push(clampPolicyKey(`pz${k}`, Number(gene[`pz${k}`] ?? def[`pz${k}`])));
+  const cw: number[] = [];
+  for (let k = 0; k < DIRECT_CW_DIM; k++) cw.push(clampPolicyKey(`cw${k}`, Number(gene[`cw${k}`] ?? def[`cw${k}`])));
   const cost_scale: number[] = [];
   for (let k = 0; k < 4; k++) cost_scale.push(clampPolicyKey(`pw${k}`, Number(gene[`pw${k}`] ?? def[`pw${k}`])));
   const geneAny = gene as Record<string, number | undefined>;
@@ -100,6 +120,7 @@ export function policyBlockFromGene(
     enabled: overrides?.enabled ?? true,
     mode,
     z,
+    cw,
     cost_scale,
     use_shield: overrides?.use_shield ?? true, // Simplex shield locked ON for deployment
     use_gru: overrides?.use_gru ?? (geneAny.use_gru !== 0),
@@ -171,8 +192,8 @@ export function mutateGene(parent: Gene, rng: RNG, scale: number): Gene {
     if (!rng.chance(k === 'pol_mode' ? 0.08 : 0.42)) continue;
     const [lo, hi] = POLICY_GENE_BOUNDS[k];
     const span = hi - lo;
-    const pScale = k.startsWith('pz') ? scale * 0.85 : scale;
-    child[k] = clampPolicyKey(k, Number(child[k]) + rng.gauss(1) * pScale * (k.startsWith('pz') ? 0.9 : span * 0.35));
+    const pScale = k.startsWith('pz') ? scale * 0.85 : k.startsWith('cw') ? scale * 1.4 : scale;
+    child[k] = clampPolicyKey(k, Number(child[k]) + rng.gauss(1) * pScale * (k.startsWith('pz') || k.startsWith('cw') ? 0.9 : span * 0.35));
   }
   return child;
 }

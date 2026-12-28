@@ -26,7 +26,18 @@
     rudder_slow: '舵机迟滞', thrust_decay: '推力衰减', link_loss: '通信断链',
   };
 
-  let apiBase = (localStorage.getItem('lab_api_base') || (window.LAB_CONFIG && window.LAB_CONFIG.apiBase) || '').replace(/\/$/, '');
+  const PAGES_GATEWAY_ORIGIN = 'https://marine-autonomy-rsi.pages.dev';
+  const sanitizeBase = (v) => {
+    const s = String(v || '').trim().replace(/\/+$/, '');
+    return (s.startsWith('https://') || s.startsWith('http://')) ? s : '';
+  };
+  let apiBase = sanitizeBase(
+    new URLSearchParams(location.search).get('apiBase') ||
+    localStorage.getItem('lab_api_base') ||
+    (window.LAB_CONFIG && window.LAB_CONFIG.apiBase) ||
+    ''
+  );
+  let activeBase = apiBase;
   const $ = (id) => document.getElementById(id);
   $('apiBaseInput').value = apiBase;
 
@@ -38,18 +49,77 @@
     return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   }
 
+  function candidateBases() {
+    const isHttp = location.protocol === 'http:' || location.protocol === 'https:';
+    const primary = apiBase || (isHttp ? '' : PAGES_GATEWAY_ORIGIN);
+    const list = [primary];
+    if (isHttp && !list.includes('')) list.push('');
+    if (!list.includes(PAGES_GATEWAY_ORIGIN)) list.push(PAGES_GATEWAY_ORIGIN);
+    return list;
+  }
+
+  async function tryFetchOnce(base, path, method, body, timeoutMs) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(new Error('请求超时')), timeoutMs);
+    try {
+      const t0 = performance.now();
+      const resp = await fetch((base || '') + path, {
+        method,
+        headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+        signal: ctrl.signal,
+        cache: 'no-store',
+      });
+      const text = await resp.text();
+      let data;
+      try { data = JSON.parse(text); } catch {
+        const err = new Error(`非 JSON 响应 (HTTP ${resp.status})，可能走了无 Functions 的静态服务器`);
+        err.retryable = true;
+        throw err;
+      }
+      if (!resp.ok && !data.ok) {
+        const err = new Error(data.error || `HTTP ${resp.status}`);
+        err.retryable = resp.status >= 500 || resp.status === 429;
+        throw err;
+      }
+      return { data, ms: Math.round(performance.now() - t0) };
+    } catch (e) {
+      if (e && e.retryable !== undefined) throw e;
+      const err = new Error(e?.name === 'AbortError' || /abort/i.test(String(e?.message)) ? `请求超时（>${Math.round(timeoutMs / 1000)}s）` : `网络不可达 (${e?.message || e})`);
+      err.retryable = true;
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async function api(path, method = 'GET', body) {
-        const t0 = performance.now();
-    const resp = await fetch((apiBase || '') + path, {
-      method,
-      headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-    });
-    const text = await resp.text();
-    let data;
-    try { data = JSON.parse(text); } catch { throw new Error(`非 JSON 响应 (HTTP ${resp.status}): ${text.slice(0, 120)}`); }
-    if (!resp.ok && !data.ok) throw new Error(data.error || `HTTP ${resp.status}`);
-    return { data, ms: Math.round(performance.now() - t0) };
+    const timeoutMs = (path.includes('/api/preview') || path.includes('/api/live3d/')) ? 120000 : 35000;
+    const bases = candidateBases();
+    const errs = [];
+    for (let i = 0; i < bases.length; i++) {
+      const base = bases[i];
+      try {
+        const out = await tryFetchOnce(base, path, method, body, timeoutMs);
+        if (i > 0) {
+          // Auto-heal: persist working gateway so a stale workers.dev override is never reused.
+          apiBase = base;
+          activeBase = base;
+          try {
+            if (apiBase) localStorage.setItem('lab_api_base', apiBase);
+            else localStorage.removeItem('lab_api_base');
+          } catch {}
+          $('apiBaseInput').value = apiBase;
+        } else {
+          activeBase = base;
+        }
+        return out;
+      } catch (e) {
+        errs.push(`${base || '同源'}: ${e.message}`);
+        if (!e.retryable) throw e;
+      }
+    }
+    throw new Error(`${errs[0] || '网络不可达'}（已尝试同源与 Pages 网关回退；请检查代理或点击「恢复同源网关」）`);
   }
 
   function setConn(ok, msg) {
@@ -59,15 +129,21 @@
     $('connText').textContent = msg;
   }
 
+  let statusInFlight = false;
   async function refreshStatus() {
+    if (statusInFlight) return;
+    statusInFlight = true;
     try {
       const { data, ms } = await api('/api/status');
       if (!data.ok) throw new Error(data.error || 'status error');
       latestStatus = data;
-      setConn(true, `云端在线 · ${ms} ms · ${data.running ? '持续迭代运行中' : '已暂停（点击「开始持续迭代」启动 7×24 自迭代）'}`);
+      const viaLabel = activeBase === '' ? '同源网关' : activeBase.replace(/^https?:\/\//, '');
+      setConn(true, `云端在线（${viaLabel}）· ${ms} ms · ${data.running ? '持续迭代运行中' : '已暂停（点击「开始持续迭代」启动 7×24 自迭代）'}`);
       renderStatus(data);
     } catch (e) {
       setConn(false, `连接失败：${e.message}`);
+    } finally {
+      statusInFlight = false;
     }
   }
 
@@ -84,12 +160,15 @@
     $('kpiSimH').textContent = `物理仿真 ${s.sim_hours} 小时 · 累计运行 ${s.active_wall_min} min`;
     $('kpiMut').textContent = Number(s.mut_scale).toFixed(4);
     $('kpiArch').textContent = `硬例档案 ${s.hard_archive_size} 例 · 精英池 ${s.elites_count}`;
-    if (s.usv30_last && s.usv30_last.n) {
+    if (s.usv30_last && s.usv30_last.n && s.usv30_last.voyage_eligible != null) {
       const u = s.usv30_last;
-      $('kpiUsv').textContent = `${u.strict_all}/30 严格`;
-      $('kpiUsvSub').textContent = `safety ${u.safety_pass}/30 · 末航点 ${u.final_wp_reached}/30 · 碰撞 ${u.collisions_episodes}`;
+      const vr = u.voyage_completion_rate != null ? `${(u.voyage_completion_rate * 100).toFixed(1)}%` : `${u.final_wp_reached}/30`;
+      const drillOk = Math.max(0, (u.effective_mission ?? u.effective_voyage ?? 0) - (u.effective_voyage ?? 0));
+      $('kpiUsv').textContent = `${vr} 有效航次`;
+      $('kpiUsvSub').textContent = `safety ${u.safety_pass}/30 · 纯航次有效 ${u.effective_voyage}/${u.voyage_eligible} (门控≥95%) · 演练有效 ${drillOk}/3 · OBB碰撞 ${u.collisions_episodes}`;
     } else {
       $('kpiUsv').textContent = '待抽检';
+      $('kpiUsvSub').textContent = '协议 v6 首轮 USV-30 硬门控尚未完成（不展示迁移前旧口径数值）';
     }
     $('kpiSlice').textContent = `${s.auto_slice_episodes} 局/片`;
     $('kpiInj').textContent = `${s.inject_queue_length ?? 0} 例待训`;
@@ -126,9 +205,10 @@
         : (s.champ_blind_valScore != null ? `现任盲测 valScore ${s.champ_blind_valScore}` : '');
       const perc = s.perception_summary;
       const percTxt = perc
-        ? `<br/><b style="color:#34d399">协议 v4 感知融合链</b>：${esc(perc.mode || 'raw_plots → Rust TrackManager')}（漏报/虚警/延迟/遮挡） · 门控 ${perc.gate_m ?? 85}m · 最大航迹龄期 ${(Number(perc.max_age_ms || 16000) / 1000).toFixed(0)}s · 扫描周期 ${perc.scan_period_s ?? 2.1}s / 延迟 ${perc.pipeline_delay_s ?? 0.35}s · 跨船型：${esc(perc.cross_hull_slots || '20%训练槽位注入辨识船型')}`
+        ? `<br/><b style="color:#34d399">协议 v6 感知融合链</b>：${esc(perc.mode || 'raw_plots → Rust TrackManager')}（漏报/虚警/延迟/遮挡） · 门控 ${perc.gate_m ?? 70}m · ARPA确认 ${perc.confirm_hits ?? 3} 点迹/限龄滑行 ${((Number(perc.non_ais_coast_ms ?? 6500)) / 1000).toFixed(1)}s · GNSS 新息完整性保护 · 最大航迹龄期 ${(Number(perc.max_age_ms || 20000) / 1000).toFixed(0)}s · 扫描周期 ${perc.scan_period_s ?? 2.1}s / 延迟 ${perc.pipeline_delay_s ?? 0.35}s`
         : '';
-      $('policyBox').innerHTML = `<b style="color:#67e8f9">学习策略 + SimplexShield 安全盾（Simplex 硬保护强制开启）</b> · 模式：<b>${esc(ps.mode || '-')}</b> · 代价权重乘子 [clear/track/prog/smooth] = <code>${cw}</code> · 安全盾最小 CPA <code>${ps.shield_min_cpa_m ?? '-'}</code> m · 保持驻留 <code>${ps.shield_hold_ms ?? '-'}</code> ms · 重规划间隔 <code>${ps.replan_every ?? '-'}</code> 拍 · 子空间 z 范数 <code>${ps.es_z_l2 ?? '-'}</code> · 搜索维度共 <b>${ps.total_evolved_params ?? 36}</b> 维（16 LabConfig + 20 策略/安全盾）${percTxt}${gateTxt ? '<br/>' + esc(gateTxt) : ''}`;
+      const bridgeTxt = `<br/><b style="color:#a78bfa">度量真值与配对</b>：协议 v${s.protocol_version ?? 6} · 50Hz OBB 船体净距/重叠 + 分级船体 CPA · bridge_build_id <code>${esc(String(s.bridge_build_id || '').slice(0, 44))}</code>`;
+      $('policyBox').innerHTML = `<b style="color:#67e8f9">学习策略 + SimplexShield 安全盾 + 桥内 L0 船体守护（硬保护强制开启）</b> · 模式：<b>${esc(ps.mode_name || String(ps.mode ?? '-'))}</b> · 代价权重乘子 [clear/track/prog/smooth] = <code>${cw}</code> · 安全盾最小 CPA <code>${ps.shield_min_cpa_m ?? '-'}</code> m · 保持驻留 <code>${ps.shield_hold_ms ?? '-'}</code> ms · 重规划间隔 <code>${ps.replan_every ?? '-'}</code> 拍 · 子空间 z(${ps.es_z_dim ?? 24}) 范数 <code>${ps.es_z_l2 ?? '-'}</code> · 直接系数 cw(${ps.direct_cw_dim ?? 12}) 范数 <code>${ps.cw_l2 ?? '-'}</code> · 搜索维度共 <b>${ps.total_evolved_params ?? 60}</b> 维${percTxt}${bridgeTxt}${gateTxt ? '<br/>' + esc(gateTxt) : ''}`;
     }
     renderGenes(s.champion, s.baseline);
     renderCurves(s.history || []);
@@ -347,12 +427,15 @@
       ['末航点到达（终局 <60m）', b && `${mark(b.final_wp_reached)}（距末点 ${b.final_wp_dist_m}m）`, `${mark(c.final_wp_reached)}（距末点 ${c.final_wp_dist_m}m）`],
       ['最小会遇距离 min_range', b ? `${b.min_range_m} m` : '-', `${c.min_range_m} m`],
       ['最大偏航 XTE / 预算', b ? `${b.max_xte_m} / ${d.scenario.pass_criteria.max_xte_m} m` : '-', `${c.max_xte_m} / ${d.scenario.pass_criteria.max_xte_m} m`],
-      ['碰撞 / 越界样本', b ? `${b.collisions} / ${b.fence_breaches}` : '-', `${c.collisions} / ${c.fence_breaches}`],
+      ['碰撞 / 越界样本（上游旧口径）', b ? `${b.collisions} / ${b.fence_breaches}` : '-', `${c.collisions} / ${c.fence_breaches}`],
+      ['OBB 船体碰撞步数 / 船体越界步数 (50Hz)', b ? `${b.hull_contact_steps ?? '-'} / ${b.fence_breach_steps ?? '-'}` : '-', `${c.hull_contact_steps ?? '-'} / ${c.fence_breach_steps ?? '-'}`],
+      ['最小船体净距 min_hull_gap_m', b ? `${b.min_hull_gap_m ?? '-'} m` : '-', `${c.min_hull_gap_m ?? '-'} m`],
+      ['纯航次有效完成 effective_voyage', b ? mark(b.effective_voyage) : '-', mark(c.effective_voyage)],
       ['期望规则引用', b ? `${mark(b.rule_cited)} ${esc((b.triggered_rules || []).join(', '))}` : '-', `${mark(c.rule_cited)} ${esc((c.triggered_rules || []).join(', '))}`],
       ['塑形奖励 reward / 云端耗时', b ? `${b.reward} / ${b.wall_ms}ms` : '-', `${c.reward} / ${c.wall_ms}ms`],
     ];
-    $('previewMetrics').innerHTML = `<div style="margin-bottom:4px;color:#e6f0ff"><strong>${esc(d.scenario.name || d.scenario.id)}</strong> ｜ 故障计划：${(d.scenario.scheduled_faults || []).map((f) => esc(FAULT_CN[f.type] || f.type)).join('、') || '无'} ｜ 航线：${d.scenario.waypoints.length} 航点 ｜ 禁航区：${(d.scenario.no_go_zones || []).length}</div>
-      <table class="metrics-table"><thead><tr><th>评测指标（口径与 run_lab 一致）</th><th>v6 默认参数</th><th>当前云端冠军</th></tr></thead><tbody>${
+    $('previewMetrics').innerHTML = `<div style="margin-bottom:4px;color:#e6f0ff"><strong>${esc(d.scenario.name || d.scenario.id)}</strong> ｜ 故障计划：${(d.scenario.scheduled_faults || []).map((f) => esc(FAULT_CN[f.type] || f.type)).join('、') || '无'} ｜ 航线：${d.scenario.waypoints.length} 航点 ｜ 禁航区：${(d.scenario.no_go_zones || []).length} ｜ 桥版本 ${esc(d.bridge_build_id || '')} · 感知 ${esc(d.perception_mode || '')}</div>
+      <table class="metrics-table"><thead><tr><th>评测指标（v6 OBB 口径）</th><th>默认基因基线</th><th>当前云端冠军</th></tr></thead><tbody>${
         rows.map((r) => `<tr><td>${r[0]}</td><td class="mono">${r[1] ?? '-'}</td><td class="mono">${r[2]}</td></tr>`).join('')
       }</tbody></table>`;
   }
@@ -360,8 +443,13 @@
   // ---------------- Events ----------------
   $('injIntensity').addEventListener('input', (e) => { $('injIntLabel').textContent = Number(e.target.value).toFixed(2); });
   $('saveApiBtn').addEventListener('click', async () => {
-    apiBase = $('apiBaseInput').value.trim().replace(/\/$/, '');
-    if (apiBase) localStorage.setItem('lab_api_base', apiBase);
+    const raw = $('apiBaseInput').value.trim();
+    apiBase = sanitizeBase(raw);
+    try {
+      if (apiBase) localStorage.setItem('lab_api_base', apiBase);
+      else localStorage.removeItem('lab_api_base');
+    } catch {}
+    $('apiBaseInput').value = apiBase;
     await refreshStatus();
   });
 
@@ -491,14 +579,15 @@
   }
   $('previewBtn').addEventListener('click', () => runPreview(null));
 
-  // Initial draw placeholder & polling
-  refreshStatus();
-  setInterval(refreshStatus, 2500);
+  // Initial draw placeholder & non-overlapping self-scheduling status poll
   drawSeaMap({
     scenario: { family: '示例占位', model: 'nomoto', duration_s: 110, target_speed_ms: 4.5, waypoints: [{ north_m: 0, east_m: 0 }, { north_m: 450, east_m: 300 }, { north_m: 900, east_m: 80 }], no_go_zones: [{ vertices: [{ north_m: 250, east_m: 80 }, { north_m: 360, east_m: 90 }, { north_m: 360, east_m: 190 }, { north_m: 250, east_m: 180 }] }], ownship_init: { north_m: 0, east_m: 0 }, targets: [], pass_criteria: { max_xte_m: 60 }, scheduled_faults: [] },
     champion: { trail: [[0, 0], [220, 130], [460, 250], [700, 150], [900, 80]] },
     baseline: { trail: [[0, 0], [250, 180], [500, 310], [720, 200], [915, 75]] },
   });
-  refreshStatus();
-  setInterval(refreshStatus, 2500);
+  async function statusLoop() {
+    await refreshStatus();
+    setTimeout(statusLoop, 3000);
+  }
+  statusLoop();
 })();

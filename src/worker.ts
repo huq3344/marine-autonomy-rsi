@@ -7,7 +7,7 @@ import bridgeModule from './bridge.wasm';
 import { FAMILIES, generateScenario, mutateScenario, RNG, makeFault, ALL_FAULTS, type Spec } from './rsi/scenario_gen.ts';
 import { WasmBridge, runEpisode } from './rsi/evaluator.ts';
 import { baseGene, type Gene } from './rsi/genes.ts';
-import { TRAIN_PERCEPTION } from './rsi/raw_perception.ts';
+import { V6_PERCEPTION } from './rsi/raw_perception.ts';
 import { CURATED_CHARTS, getCuratedBundleById } from './rsi/chart_source.ts';
 
 export { RsiTrainer } from './trainer.ts';
@@ -36,6 +36,9 @@ function stub(env: Env) {
   const id = env.TRAINER.idFromName('global-rsi-trainer');
   return env.TRAINER.get(id);
 }
+
+// Short-lived per-isolate champion cache so burst /api/preview requests do not all queue on the busy training DO.
+let previewChampionCache: { gene: Gene | null; at: number } = { gene: null, at: 0 };
 
 export default {
   async fetch(req: Request, env: Env, ctx: any): Promise<Response> {
@@ -141,16 +144,54 @@ export default {
         }
 
         const doStub = stub(env);
-        const stResp = await doStub.fetch('https://internal/status');
-        const st: any = await stResp.json();
-        const champion: Gene = st.champion || baseGene();
+        let champion: Gene | null = previewChampionCache.gene;
+        const cacheFresh = !!champion && (Date.now() - previewChampionCache.at) < 60_000;
+        if (!cacheFresh || body.forceRefreshChampion) {
+          const ctrl = new AbortController();
+          const timer = setTimeout(() => ctrl.abort(), 4000);
+          try {
+            const stResp = await doStub.fetch('https://internal/status', { signal: ctrl.signal } as any);
+            const st: any = await stResp.json();
+            if (st && st.champion) {
+              champion = st.champion;
+              previewChampionCache = { gene: champion, at: Date.now() };
+            }
+          } catch {
+            // Training DO is inside a synchronous WASM slice; fall back to cached champion if available.
+          } finally {
+            clearTimeout(timer);
+          }
+        }
+        if (!champion) {
+          return json({ ok: false, retryable: true, error: '训练实例正在执行训练分片，读取冠军参数超时，请稍后重试' }, 503);
+        }
+        const championCacheAgeS = Number(((Date.now() - previewChampionCache.at) / 1000).toFixed(1));
 
-        const brBase = new WasmBridge(bridgeModule as unknown as WebAssembly.Module);
-        const brChamp = new WasmBridge(bridgeModule as unknown as WebAssembly.Module);
         const compare = body.compare !== false;
-        const percOpt = body.perception === false ? undefined : (body.perceptionMode === 'nmea' ? { ...TRAIN_PERCEPTION, mode: 'nmea' as const } : TRAIN_PERCEPTION);
-        const outBase = compare ? runEpisode(brBase, sc, baseGene(), { captureTrace: true, perception: percOpt, policyOverride: { enabled: false } }) : null;
-        const outChamp = runEpisode(brChamp, sc, champion, { captureTrace: true, perception: percOpt });
+        const basePerc = body.perceptionMode === 'nmea' ? { ...V6_PERCEPTION, mode: 'nmea' as const } : V6_PERCEPTION;
+        const percOpt = body.perception === false ? undefined : (body.perceptionConfig && typeof body.perceptionConfig === 'object' ? { ...basePerc, ...body.perceptionConfig } : basePerc);
+
+        // Run WASM episodes inside a dedicated preview Durable Object instance (separate from training DO).
+        const previewStub = env.TRAINER.get(env.TRAINER.idFromName('preview-episode-runner'));
+        const evalCtrl = new AbortController();
+        const evalTimer = setTimeout(() => evalCtrl.abort(), 25_000);
+        let evalData: any;
+        try {
+          const evalResp = await previewStub.fetch('https://preview.internal/preview-episodes', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ scenario: sc, champion, compare, perception: percOpt ?? false, captureTrace: true }),
+            signal: evalCtrl.signal,
+          } as any);
+          evalData = await evalResp.json();
+          if (!evalResp.ok || !evalData?.ok) {
+            return json({ ok: false, retryable: true, error: evalData?.error || `预览评估实例返回 HTTP ${evalResp.status}` }, 502);
+          }
+        } finally {
+          clearTimeout(evalTimer);
+        }
+        const outChamp = evalData.championOut;
+        const outBase = evalData.baselineOut;
 
         const brief = (r: any) => r ? {
           safety_pass: r.safety_pass, strict_all: r.strict_all, strict_goal: r.strict_goal,
@@ -161,6 +202,11 @@ export default {
           triggered_rules: r.triggered_rules, route_completion: r.route_completion,
           trail: r.trail, targets_trail: r.targets_trail, wall_ms: r.wall_ms,
           perc_mean_tracks: r.perc_mean_tracks, perc_bad_frames: r.perc_bad_frames, shield_interventions: r.shield_interventions,
+          hull_contact_steps: r.hull_contact_steps, fence_breach_steps: r.fence_breach_steps,
+          min_hull_gap_m: r.min_hull_gap_m, min_hull_signed_clearance_m: r.min_hull_signed_clearance_m,
+          cpa_min_margin_m: r.cpa_min_margin_m, non_finite_steps: r.non_finite_steps,
+          voyage_eligible: r.voyage_eligible, effective_voyage: r.effective_voyage, effective_mission: r.effective_mission,
+          bridge_build_id: r.bridge_build_id,
         } : null;
 
         const scenarioView = {
@@ -180,12 +226,17 @@ export default {
           champion_strict: outChamp.strict_all, champion_goal: outChamp.final_wp_reached,
           baseline_strict: outBase?.strict_all ?? null, baseline_goal: outBase?.final_wp_reached ?? null,
         };
-        ctx?.waitUntil?.(doStub.fetch('https://internal/preview-record', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(previewSummary),
-        }));
+        try {
+          ctx?.waitUntil?.(doStub.fetch('https://internal/preview-record', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(previewSummary),
+          }).catch(() => {}));
+        } catch {}
 
         return json({
           ok: true,
+          champion_cache_age_s: championCacheAgeS,
+          bridge_build_id: outChamp.bridge_build_id,
+          perception_mode: percOpt ? (percOpt.mode || 'raw_plots') : 'off',
           scenario: scenarioView,
           champion_gene: champion,
           baseline: brief(outBase),

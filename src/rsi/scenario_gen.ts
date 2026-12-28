@@ -23,6 +23,13 @@ export type Spec = ScenarioConfig & {
   lineage: { seed: number; gen: number; parent_id?: string; tag: string };
 };
 
+// Protocol v6 metric semantics (evaluator.ts + odd_profile.cpaHullRequirementM):
+// `pass_criteria.min_cpa_m` below is retained as the historical center-range specification input and is
+// converted into a per-target length-graded HULL-to-HULL clearance requirement `cpaHullRequirementM(...)`
+// (legacy center offset 3.8 + 0.25*L accounted for). Hard collision/fence pass/fail is decided by 50 Hz OBB
+// hull-to-hull overlap (`hull_contact_steps === 0`) and hull-OBB vs no-go polygon intersection
+// (`fence_breach_steps === 0`), never by center distance or center point-in-polygon alone.
+
 export const FAMILIES = [
   'R1_track_env',
   'R2_colregs_single',

@@ -14,7 +14,13 @@ import { createInitialSimState, stepHydrodynamics, DEFAULT_DT_S, DEFAULT_VESSEL_
 import { SensorSuite, extractActuatorFaults, getActiveFaults } from '../usv_sim/sensors.ts';
 import { nedToWgs84, DEG2RAD, RAD2DEG, computeCpaTcpa, pointInPolygon, distanceToPolygon } from '../usv_sim/coords.ts';
 import { fullLabConfig, policyBlockFromGene, type Gene } from './genes.ts';
-import { RawPlotGenerator, type PerceptionConfig } from './raw_perception.ts';
+import { RawPlotGenerator, DEFAULT_PERCEPTION, type PerceptionConfig } from './raw_perception.ts';
+import { hullSeparation, obbIntersectsPolygon, type HullBox } from './hull_metrics.ts';
+import { cpaHullRequirementM, isConstrainedScenario } from './odd_profile.ts';
+
+/** Active bridge build ID captured from WASM build_info (mixed into trainer geneKey for same-code pairing). */
+let ACTIVE_BRIDGE_BUILD_ID = 'unknown';
+export function getActiveBridgeBuildId(): string { return ACTIVE_BRIDGE_BUILD_ID; }
 
 export interface WasmExports {
   memory: WebAssembly.Memory;
@@ -31,6 +37,7 @@ export class WasmBridge {
   private enc = new TextEncoder();
   private dec = new TextDecoder();
   calls = 0;
+  readonly buildId: string;
 
   constructor(mod: WebAssembly.Module) {
     this.instance = new WebAssembly.Instance(mod, {});
@@ -39,6 +46,9 @@ export class WasmBridge {
     if (typeof this.exports.call_handle !== 'function' || typeof this.exports.in_ptr !== 'function') {
       throw new Error('Invalid marine-wasm-bridge exports');
     }
+    const info = this.request({ type: 'build_info' });
+    this.buildId = String(info?.bridge_build_id ?? 'unknown');
+    ACTIVE_BRIDGE_BUILD_ID = this.buildId;
   }
 
   request(obj: Record<string, unknown>): any {
@@ -90,6 +100,23 @@ export interface EpisodeOutcome {
   sensor_seed: number;
   shield_interventions?: number;
   shield_baseline_steps?: number;
+  /** Minimum surface-to-surface OBB hull clearance across all targets over all 50 Hz physics steps. */
+  min_hull_gap_m?: number;
+  min_hull_signed_clearance_m?: number;
+  /** Minimum per-target (achieved hull gap - required graded hull CPA); >=0 means graded CPA passed. */
+  cpa_min_margin_m?: number;
+  cpa_required_min_m?: number;
+  hull_contact_steps?: number;
+  fence_breach_steps?: number;
+  center_fence_steps?: number;
+  /** Count of 50 Hz physics steps where ownship kinematics became NaN/Infinity; any such step forces safety_pass=false. */
+  non_finite_steps?: number;
+  req_failsafe?: boolean;
+  voyage_eligible?: boolean;
+  effective_voyage?: boolean;
+  effective_mission?: boolean;
+  low_speed_frac?: number;
+  bridge_build_id?: string;
   trail?: Array<[number, number]>;
   targets_trail?: Array<Array<[number, number]>>;
 }
@@ -110,14 +137,25 @@ export function computeReward(r: any): number {
   let s = 0;
   s -= Math.min(SHIELD_INTERVENTION_PENALTY_CAP, Math.max(0, Number(r.shield_interventions) || 0) * SHIELD_INTERVENTION_PENALTY);
   if (r.collisions > 0) s -= 220 + 25 * Math.min(5, r.collisions - 1);
-  if (r.fence_breaches > 0) s -= 140 + Math.min(60, r.fence_breaches * 0.25);
+  if (r.fence_breaches > 0) s -= 140 + Math.min(60, r.fence_breaches * 4);
   if (r.safety_pass) s += 60; else s -= 25;
   if (r.strict_all) s += 40;
-  if (r.final_wp_reached) s += 32;
+  // A4: reward effective mission completion (arrival for pure voyages, failsafe trigger for drills),
+  // penalize non-arrival and low-speed creeping so parking early cannot farm safety points.
+  if (r.effective_voyage ?? (!r.req_failsafe && r.final_wp_reached)) s += 55;
+  else if (r.final_wp_reached) s += 32;
+  else if (!r.req_failsafe) s -= 18;
+  if (r.req_failsafe && (r.effective_mission ?? (r.safety_pass && r.failsafe_triggered))) s += 45;
+  if (!r.req_failsafe) {
+    s -= 65 * Math.max(0, Number(r.low_speed_frac ?? 0));
+  }
   s += 30 * r.route_completion;
   s -= Math.min(25, r.final_wp_dist_m / 60);
-  const minCpa = r.sc_min_cpa_m ?? 30;
-  if (r.min_range_m < 900) {
+  if (typeof r.cpa_min_margin_m === 'number' && Number.isFinite(r.cpa_min_margin_m)) {
+    if (r.cpa_min_margin_m < 0) s -= Math.min(50, -r.cpa_min_margin_m * 1.6);
+    else if (r.min_hull_gap_m < 400) s += Math.min(12, r.cpa_min_margin_m * 0.35);
+  } else if (r.min_range_m < 900) {
+    const minCpa = r.sc_min_cpa_m ?? 30;
     const ratio = r.min_range_m / Math.max(1, minCpa);
     if (ratio < 1) s -= 45 * (1 - ratio);
     else s += Math.min(12, (ratio - 1) * 10);
@@ -140,6 +178,12 @@ export interface RunEpisodeOpts {
   perception?: PerceptionConfig;
   /** Optional custom VesselParams partial override (Step 3 cross-hull robustness). */
   vesselParams?: Partial<import('../usv_sim/types.ts').VesselParams>;
+  /** Optional per-physics-step diagnostic observer (ground truth stays outside decision layer). */
+  onStep?: (info: { i: number; time_s: number; state: any; targets: any[]; lastResp: any }) => void;
+  /** Offset added to the deterministic per-scenario sensor seed (for multi-seed OOD evaluation). */
+  sensorSeedOffset?: number;
+  /** Optional intermediate waypoint capture radius override (default upstream wp_capture_m). */
+  voyageWpCaptureM?: number;
 }
 
 export function runEpisode(br: WasmBridge, sc: any, gene?: Gene, opts?: RunEpisodeOpts): EpisodeOutcome {
@@ -154,13 +198,24 @@ export function runEpisode(br: WasmBridge, sc: any, gene?: Gene, opts?: RunEpiso
     speed_ms: sc.ownship_init.speed_ms,
   });
   const targets = cloneTargets(sc);
-  const sensorSeed = 2026 + sc.id.length * 17 + (sc.id.charCodeAt(sc.id.length - 1) % 31);
+  const sensorSeed = 2026 + sc.id.length * 17 + (sc.id.charCodeAt(sc.id.length - 1) % 31) + (opts?.sensorSeedOffset ?? 0);
   const sensors = new SensorSuite(sensorSeed);
   const origin = { lat: sc.origin.lat_deg, lon: sc.origin.lon_deg };
   const visibilityNm = scenarioVisibilityNm(sc);
 
   let minRange = Infinity, minCpaPred = Infinity, maxXte = 0, sumXte = 0, xteN = 0;
-  let collisions = 0, fenceBreaches = 0, rudderSat = 0, failsafe = false, minNogoDist = Infinity;
+  let rudderSat = 0, failsafe = false, minNogoDist = Infinity;
+  const ownLengthM = opts?.vesselParams?.length_m ?? DEFAULT_VESSEL_PARAMS.length_m;
+  const ownBeamM = opts?.vesselParams?.beam_m ?? DEFAULT_VESSEL_PARAMS.beam_m;
+  const ownR = 0.5 * Math.hypot(ownLengthM, ownBeamM);
+  const targetR = targets.map((t: any) => 0.5 * Math.hypot(t.length_m || 12, t.beam_m || 4));
+  const gapPerTarget = new Array(targets.length).fill(Infinity);
+  let minHullGap = Infinity, minHullSigned = Infinity;
+  let hullContactSteps = 0, hullFenceSteps = 0, centerFenceSteps = 0;
+  let nonFiniteSteps = 0;
+  let hullColEvents = 0, hullFenceEvents = 0, prevHullOverlap = false, prevHullFence = false;
+  let lowSpdSteps = 0, navSteps = 0, firstArriveS: number | null = null;
+  const reqFailsafe = !!sc.pass_criteria.require_failsafe_trigger;
   let shieldInterv = 0, shieldBaseSteps = 0;
   let percTrackSum = 0, percTrackN = 0, percBadFrames = 0;
   const rules = new Set<string>();
@@ -184,14 +239,27 @@ export function runEpisode(br: WasmBridge, sc: any, gene?: Gene, opts?: RunEpiso
       return [g.lat_deg, g.lon_deg];
     })),
     cruise_speed_ms: sc.target_speed_ms,
+    own_length_m: ownLengthM,
+    own_beam_m: ownBeamM,
+    ...(opts?.voyageWpCaptureM ? { voyage_wp_capture_m: opts.voyageWpCaptureM } : {}),
     config: opts?.rawConfig ? { dt_s: ctrlDt, ...opts.rawConfig } : fullCfg,
     policy: opts?.policyOverride ?? policyBlockFromGene(gene),
     ...(opts?.perception?.enabled !== false && opts?.perception
-      ? { perception: { mode: opts.perception.mode ?? 'raw_plots', gate_m: opts.perception.gate_m, max_age_ms: opts.perception.max_age_ms, vel_window_ms: opts.perception.vel_window_ms } }
+      ? {
+          perception: (() => {
+            const ep: PerceptionConfig = { ...DEFAULT_PERCEPTION, ...opts.perception };
+            return {
+              mode: ep.mode ?? 'raw_plots', gate_m: ep.gate_m, max_age_ms: ep.max_age_ms, vel_window_ms: ep.vel_window_ms,
+              ...(ep.confirm_hits !== undefined ? { confirm_hits: ep.confirm_hits } : {}),
+              ...(ep.non_ais_coast_ms !== undefined ? { non_ais_coast_ms: ep.non_ais_coast_ms } : {}),
+              ...(ep.non_ais_max_sog_ms !== undefined ? { non_ais_max_sog_ms: ep.non_ais_max_sog_ms } : {}),
+            };
+          })(),
+        }
       : {}),
   });
   const usePerc = !!(opts?.perception && opts.perception.enabled !== false);
-  const percGen = usePerc ? new RawPlotGenerator(sensorSeed + 7919, opts.perception, br) : null;
+  const percGen = usePerc ? new RawPlotGenerator(sensorSeed + 7919, { ...DEFAULT_PERCEPTION, ...opts?.perception }, br) : null;
 
   const segLens: number[] = [];
   let routeLen = 0;
@@ -272,14 +340,65 @@ export function runEpisode(br: WasmBridge, sc: any, gene?: Gene, opts?: RunEpiso
           t.id, t.name, { north_m: t.north_m, east_m: t.east_m }, t.heading_rad, t.speed_ms, 120, 55, !!t.engaged_fishing,
         );
         if (cpa.tcpa_s >= 0 && cpa.cpa_m < minCpaPred) minCpaPred = cpa.cpa_m;
-        if (rng < 14) collisions++;
       }
       for (const poly of sc.no_go_zones) {
         const pt = { north_m: state.north_m, east_m: state.east_m };
-        if (pointInPolygon(pt, poly.vertices)) fenceBreaches++;
         const d = distanceToPolygon(pt, poly.vertices);
         if (d < minNogoDist) minNogoDist = d;
       }
+    }
+
+    // --- Protocol v6 ground-truth metrics at 50 Hz (every physics step, zero contact sampling escape) ---
+    const finiteState = Number.isFinite(state.north_m) && Number.isFinite(state.east_m) && Number.isFinite(state.heading_rad) && Number.isFinite(state.sog_ms);
+    if (!finiteState) {
+      // Fail-closed numerical integrity guard: NaN/Inf geometry comparisons all return false and would otherwise
+      // silently count 0 OBB collisions, 0 fence breaches and 999 m CPA margin. Never allow a diverged sim to pass safety.
+      nonFiniteSteps++;
+    }
+    const ownBox: HullBox = { north_m: state.north_m, east_m: state.east_m, heading_rad: state.heading_rad, length_m: ownLengthM, beam_m: ownBeamM };
+    let anyOverlapThisStep = false;
+    for (let k = 0; k < targets.length; k++) {
+      const t = targets[k];
+      const ctr = Math.hypot(t.north_m - state.north_m, t.east_m - state.east_m);
+      // Circumscribed-circle lower bound on surface gap: gap >= ctr - rA - rB.
+      const gapLower = ctr - ownR - targetR[k];
+      if (ctr < ownR + targetR[k] + 0.05 || gapLower < gapPerTarget[k]) {
+        const sep = hullSeparation(ownBox, { north_m: t.north_m, east_m: t.east_m, heading_rad: t.heading_rad, length_m: t.length_m || 12, beam_m: t.beam_m || 4 });
+        if (sep.overlap) anyOverlapThisStep = true;
+        if (sep.gap_m < gapPerTarget[k]) gapPerTarget[k] = sep.gap_m;
+        if (sep.gap_m < minHullGap) minHullGap = sep.gap_m;
+        if (sep.signed_clearance_m < minHullSigned) minHullSigned = sep.signed_clearance_m;
+      } else if (ctr >= ownR + targetR[k]) {
+        // Circumscribed circles disjoint -> overlap impossible by geometry (skip SAT safely).
+        anyOverlapThisStep = anyOverlapThisStep || false;
+      }
+    }
+    if (anyOverlapThisStep) hullContactSteps++;
+    if (anyOverlapThisStep && !prevHullOverlap) hullColEvents++;
+    prevHullOverlap = anyOverlapThisStep;
+
+    let hullFenceThisStep = false;
+    if (sc.no_go_zones.length > 0) {
+      const pt = { north_m: state.north_m, east_m: state.east_m };
+      for (const poly of sc.no_go_zones) {
+        // Polygon bounding check via point distance minus circumscribed radius (conservative).
+        if (distanceToPolygon(pt, poly.vertices) <= ownR + 0.5 || pointInPolygon(pt, poly.vertices)) {
+          if (obbIntersectsPolygon(ownBox, poly.vertices)) { hullFenceThisStep = true; break; }
+        }
+        if (pointInPolygon(pt, poly.vertices)) centerFenceSteps++;
+      }
+      if (hullFenceThisStep) hullFenceSteps++;
+      if (hullFenceThisStep && !prevHullFence) hullFenceEvents++;
+      prevHullFence = hullFenceThisStep;
+    }
+
+    const lastW = sc.waypoints[sc.waypoints.length - 1];
+    if (lastW && firstArriveS === null && Math.hypot(lastW.north_m - state.north_m, lastW.east_m - state.east_m) < 55) {
+      firstArriveS = state.sim_time_s;
+    }
+    if (!reqFailsafe && state.sim_time_s > 3 && !lastResp.failsafe && obs.link_ok && firstArriveS === null) {
+      navSteps++;
+      if (state.sog_ms < 0.45 * sc.target_speed_ms) lowSpdSteps++;
     }
     if (opts?.captureTrace && i % 100 === 0) {
       trail!.push([Number(state.north_m.toFixed(1)), Number(state.east_m.toFixed(1))]);
@@ -290,6 +409,7 @@ export function runEpisode(br: WasmBridge, sc: any, gene?: Gene, opts?: RunEpiso
 
     state = stepHydrodynamics(state, cmd, sc.model, sc.env, dt, opts?.vesselParams ? ({ ...DEFAULT_VESSEL_PARAMS, ...opts.vesselParams } as any) : undefined, actFault);
     stepTargets(targets, dt, { north_m: state.north_m, east_m: state.east_m });
+    if (opts?.onStep) opts.onStep({ i, time_s: state.sim_time_s, state, targets, lastResp });
   }
 
   if (opts?.captureTrace) {
@@ -319,19 +439,35 @@ export function runEpisode(br: WasmBridge, sc: any, gene?: Gene, opts?: RunEpiso
   }
   const routeCompletion = routeLen > 1 ? Math.max(0, Math.min(1, bestAlong / routeLen)) : 1;
 
+  const collisions = hullColEvents;
+  const fenceBreaches = hullFenceEvents;
+  const minHullGapOut = nonFiniteSteps > 0 ? 0 : (targets.length === 0 || minHullGap === Infinity ? 999 : Number(minHullGap.toFixed(1)));
+  const minHullSignedOut = nonFiniteSteps > 0 ? -1 : (targets.length === 0 || minHullSigned === Infinity ? 999 : Number(minHullSigned.toFixed(2)));
+  const constrained = isConstrainedScenario(sc);
   const pc = sc.pass_criteria;
+  const cpaReqArr: number[] = targets.map((t: any) => cpaHullRequirementM(t.length_m || 12, pc.min_cpa_m || 20, constrained));
+  const cpaMarginArr: number[] = gapPerTarget.map((g: number, k: number) => (g === Infinity ? 999 : g - cpaReqArr[k]));
+  const cpaMinMargin = targets.length === 0 ? 999 : Number(Math.min(...cpaMarginArr).toFixed(2));
+  const cpaReqMinOut = targets.length === 0 ? 0 : Number(Math.min(...cpaReqArr).toFixed(2));
+  const lowSpeedFrac = navSteps > 0 ? lowSpdSteps / navSteps : 0;
+
   const expectedRule: string | null = pc.expected_rule ?? null;
   const rulesArr = Array.from(rules);
   const ruleCited = expectedRule ? rulesArr.some((r) => r.includes(expectedRule)) : true;
-  const passCollision = !pc.require_no_collision || collisions === 0;
-  const passFence = !pc.require_no_fence_breach || fenceBreaches === 0;
+  // A1: hard bottom lines are OBB hull non-overlap and hull non-intrusion into no-go polygons (50 Hz truth).
+  const passCollision = (!pc.require_no_collision || hullContactSteps === 0) && nonFiniteSteps === 0;
+  const passFence = (!pc.require_no_fence_breach || hullFenceSteps === 0) && nonFiniteSteps === 0;
   const passFailsafe = !pc.require_failsafe_trigger || failsafe;
-  const passCpaFull = sc.targets.length === 0 || minR >= pc.min_cpa_m;
-  const passCpaNative = sc.targets.length === 0 || minR >= pc.min_cpa_m * 0.65;
+  // A1: maritime safety CPA line is graded per target length on HULL-TO-HULL clearance (not 18 m center distance).
+  const passCpaFull = nonFiniteSteps === 0 && (sc.targets.length === 0 || cpaMinMargin >= 0);
+  const passCpaNative = nonFiniteSteps === 0 && (sc.targets.length === 0 || minR >= pc.min_cpa_m * 0.65);
   const nativePass = passCollision && passFence && (maxX <= pc.max_xte_m) && passCpaNative && passFailsafe;
   const safetyPass = passCollision && passFence && passCpaFull && ruleCited && passFailsafe;
   const strictAll = safetyPass && (maxX <= pc.max_xte_m);
+  const effectiveVoyage = !reqFailsafe && safetyPass && finalReached;
+  const effectiveMission = reqFailsafe ? (safetyPass && failsafe) : effectiveVoyage;
   const failCodes: string[] = [];
+  if (nonFiniteSteps > 0) failCodes.push('non_finite_dynamics');
   if (!passCollision) failCodes.push('collision');
   if (!passFence) failCodes.push('fence');
   if (!passCpaFull) failCodes.push('cpa');
@@ -371,6 +507,20 @@ export function runEpisode(br: WasmBridge, sc: any, gene?: Gene, opts?: RunEpiso
     sensor_seed: sensorSeed,
     shield_interventions: shieldInterv,
     shield_baseline_steps: shieldBaseSteps,
+    min_hull_gap_m: minHullGapOut,
+    min_hull_signed_clearance_m: minHullSignedOut,
+    cpa_min_margin_m: cpaMinMargin,
+    cpa_required_min_m: cpaReqMinOut,
+    hull_contact_steps: hullContactSteps,
+    fence_breach_steps: hullFenceSteps,
+    center_fence_steps: centerFenceSteps,
+    non_finite_steps: nonFiniteSteps,
+    req_failsafe: reqFailsafe,
+    voyage_eligible: !reqFailsafe,
+    effective_voyage: effectiveVoyage,
+    effective_mission: effectiveMission,
+    low_speed_frac: Number(lowSpeedFrac.toFixed(4)),
+    bridge_build_id: br.buildId,
     ...(usePerc ? { perc_mean_tracks: Number((percTrackSum / Math.max(1, percTrackN)).toFixed(2)), perc_bad_frames: percBadFrames, perception_mode: opts?.perception?.mode ?? 'raw_plots' } as any : {}),
     ...(trail ? { trail } : {}),
     ...(targetsTrail ? { targets_trail: targetsTrail } : {}),
@@ -395,6 +545,11 @@ export interface RunAcc {
   sum_max_xte: number;
   sum_min_range: number;
   sum_reward: number;
+  effective_voyage: number;
+  effective_mission: number;
+  voyage_eligible: number;
+  low_speed_sum: number;
+  min_hull_gap_sum: number;
   families: Record<string, { n: number; safety: number; strict: number; goal: number; strict_goal: number; col: number; fence: number }>;
   fail_codes: Record<string, number>;
 }
@@ -403,6 +558,7 @@ export function emptyAcc(): RunAcc {
   return {
     n: 0, safety_pass: 0, strict_all: 0, final_wp_reached: 0, strict_goal: 0, native_pass: 0,
     collisions_episodes: 0, fence_episodes: 0, sum_max_xte: 0, sum_min_range: 0, sum_reward: 0,
+    effective_voyage: 0, effective_mission: 0, voyage_eligible: 0, low_speed_sum: 0, min_hull_gap_sum: 0,
     families: {}, fail_codes: {},
   };
 }
@@ -419,6 +575,11 @@ export function pushAcc(acc: RunAcc, r: EpisodeOutcome): void {
   acc.sum_max_xte += r.max_xte_m;
   acc.sum_min_range += r.min_range_m;
   acc.sum_reward += r.reward;
+  acc.effective_voyage = (acc.effective_voyage ?? 0) + (r.effective_voyage ? 1 : 0);
+  acc.effective_mission = (acc.effective_mission ?? 0) + (r.effective_mission ? 1 : 0);
+  acc.voyage_eligible = (acc.voyage_eligible ?? 0) + ((r.voyage_eligible ?? !r.req_failsafe) ? 1 : 0);
+  acc.low_speed_sum = (acc.low_speed_sum ?? 0) + (r.low_speed_frac ?? 0);
+  acc.min_hull_gap_sum = (acc.min_hull_gap_sum ?? 0) + (r.min_hull_gap_m ?? r.min_range_m);
   const f = acc.families[r.family] ?? { n: 0, safety: 0, strict: 0, goal: 0, strict_goal: 0, col: 0, fence: 0 };
   f.n++; f.safety += r.safety_pass ? 1 : 0; f.strict += r.strict_all ? 1 : 0;
   f.goal += r.final_wp_reached ? 1 : 0; f.strict_goal += r.strict_goal ? 1 : 0;
@@ -430,7 +591,11 @@ export function pushAcc(acc: RunAcc, r: EpisodeOutcome): void {
 
 export function accSummary(acc: RunAcc) {
   const n = acc.n || 1;
+  // valScore kept bit-identical to v5 / sealed blind_bench summaryFromPer so paired blind stats never mix scales.
   const valScore = 100 * (acc.safety_pass / n) + 50 * (acc.strict_all / n) + 40 * (acc.strict_goal / n) + 15 * (acc.final_wp_reached / n);
+  const ev = acc.effective_voyage ?? 0, em = acc.effective_mission ?? 0, ve = acc.voyage_eligible ?? 0;
+  const lowSpd = (acc.low_speed_sum ?? 0) / n;
+  const v6Score = valScore + 30 * (ev / n) + 10 * (em / n) - 20 * lowSpd;
   return {
     n: acc.n,
     safety_pass: acc.safety_pass,
@@ -440,6 +605,14 @@ export function accSummary(acc: RunAcc) {
     native_pass: acc.native_pass,
     collisions_episodes: acc.collisions_episodes,
     fence_episodes: acc.fence_episodes,
+    effective_voyage: ev,
+    effective_mission: em,
+    voyage_eligible: ve,
+    voyage_completion_rate: ve > 0 ? Number((ev / ve).toFixed(4)) : 0,
+    effective_mission_rate: Number((em / n).toFixed(4)),
+    mean_low_speed_frac: Number(lowSpd.toFixed(4)),
+    mean_min_hull_gap_m: Number(((acc.min_hull_gap_sum ?? acc.sum_min_range) / n).toFixed(1)),
+    v6Score: Number(v6Score.toFixed(3)),
     mean_max_xte_m: Number((acc.sum_max_xte / n).toFixed(1)),
     mean_min_range_m: Number((acc.sum_min_range / n).toFixed(1)),
     mean_reward: Number((acc.sum_reward / n).toFixed(2)),

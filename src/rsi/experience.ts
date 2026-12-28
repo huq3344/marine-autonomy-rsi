@@ -89,11 +89,11 @@ export function buildGenerationLesson(args: {
       `主要基因调整：${topDiffs || '微调'}。` +
       (famNotes.length ? ` 改善最显著的场景族：${famNotes.slice(0, 3).join('、')}。` : '') +
       ` 搜索策略：将扰动尺度 mutScale 由 ${args.mutBefore.toFixed(3)} 收缩至 ${args.mutAfter.toFixed(3)} 以在新冠军邻域精细开发。` +
-      (args.usv30 ? ` USV-30 硬门槛核验后成绩：safety ${args.usv30.safety_pass}/30，strict ${args.usv30.strict_all}/30，末航点 ${args.usv30.final_wp_reached}/30。` : '') +
+      (args.usv30 ? ` USV-30 硬门槛核验后成绩：safety ${args.usv30.safety_pass}/30，strict ${args.usv30.strict_all}/30，纯航次有效完成 ${args.usv30.effective_voyage ?? '-'}/${args.usv30.voyage_eligible ?? 27}（完成率 ${((args.usv30.voyage_completion_rate ?? 0) * 100).toFixed(1)}%，要求≥95%），船体碰撞局 ${args.usv30.collisions_episodes}。` : '') +
       (args.injectedUsed > 0 ? ` 本代训练批次含 ${args.injectedUsed} 个手动 AI 注入场景。` : '');
   } else {
-    title = `第 ${args.gen} 代保留原冠军：未通过固定盲测统计显著门控或 USV-30 硬门槛（连续保留 ${args.consecutiveReject} 次）`;
-    text = `固定密封盲测集上原冠军基准 valScore 为 ${args.valResults[0]?.s.valScore ?? '-'}，锦标赛最强挑战者训练分 bestChallengerTrain 为 ${args.bestChallengerTrain?.valScore ?? '-'}（valScore）。协议 v2 要求：盲测安全与碰撞/越界不恶化，且配对净收益满足 bootstrap 95% CI 下界>0（或净增到港≥3 且场景族安全零退化），并通过 USV-30 safety/strict/末航点均不下降的硬门槛，方可晋升。` +
+    title = `第 ${args.gen} 代保留原冠军：未通过固定盲测统计显著门控、USV-30 有效航次硬门槛或滚动 OOD 核验（连续保留 ${args.consecutiveReject} 次）`;
+    text = `固定密封盲测集上原冠军基准 valScore 为 ${args.valResults[0]?.s.valScore ?? '-'}，锦标赛最强挑战者训练分 bestChallengerTrain 为 ${args.bestChallengerTrain?.valScore ?? '-'}（valScore）。协议 v6 要求：50 Hz OBB 船体碰撞/越界与分级船体 CPA 口径下盲测配对收益满足 bootstrap 95% CI 下界>0（或净增到港≥3 且场景族安全零退化）且反停船覆盖层不退化，USV-30 纯航次有效航次完成率 ≥95% 且各项不劣于现任，并在每代新抽样种子+新噪声偏移的滚动 OOD 验证中通过非劣性核验，方可晋升。` +
       (bestCh ? ` 本轮最强挑战者验证集表现为 safety ${bestCh.safety_pass}/${bestCh.n}、strict ${bestCh.strict_all}、strict_goal ${bestCh.strict_goal}、valScore ${bestCh.valScore}（碰撞 ${bestCh.collisions_episodes} 局、越界 ${bestCh.fence_episodes} 局），未满足全部晋升条件。` : '') +
       (args.consecutiveReject < 2
         ? ` 经验：训练批次的表观优势可能是对当前抽样批次的过拟合，维持泛化更稳健的原冠军（mutScale 保持 ${args.mutAfter.toFixed(3)}）。`
