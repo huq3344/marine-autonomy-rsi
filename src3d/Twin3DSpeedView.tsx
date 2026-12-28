@@ -12,7 +12,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import {
   Camera,
   ChevronDown,
@@ -45,7 +44,7 @@ import {
   DEFAULT_DEBUG_LAYERS,
   type DebugLayerToggles,
 } from '@usv/twin3d/debugLayers';
-import { createOceanSystem, ENV_PRESETS, sampleOceanHeight } from '@usv/twin3d/oceanShader';
+import { createOceanSystem, ENV_PRESETS, sampleOceanHeight, sampleOceanSurface, type OceanSurfaceSample } from './oceanPro';
 import {
   buildTargetVesselMesh,
   rebuildNoGoZonesGroup,
@@ -54,6 +53,7 @@ import {
 import { rebuildChartTerrainGroup, rebuildSeamarkGroup, createSeaChartOverlay, disposeSeamarkGroup } from './chartOverlay3D';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { createUsvModel } from '@usv/twin3d/usvModel';
+import { batchUsvStaticMeshes } from './usvBatch';
 import {
   computeTwinRadarEcho,
   encodeTwinTargetAis,
@@ -124,6 +124,8 @@ const _camGoalLook = new THREE.Vector3();
 const _projVec = new THREE.Vector3();
 const _tgtPos = new THREE.Vector3();
 const _tgtQuat = new THREE.Quaternion();
+const _surfOwn: OceanSurfaceSample = { height: 0, slopeX: 0, slopeZ: 0 };
+const _surfTgt: OceanSurfaceSample = { height: 0, slopeX: 0, slopeZ: 0 };
 
 interface TargetVisual {
   mesh: THREE.Group;
@@ -400,11 +402,8 @@ export const Twin3DSpeedView: React.FC<Twin3DViewProps> = ({
     scene.background = new THREE.Color(initP.fogColor);
     scene.fog = new THREE.FogExp2(initP.fogColor, initP.fogDensity);
 
-    // Procedural RoomEnvironment reflections for metallic masts, windows, brass propeller
+    // P1: sky-matched PMREM environment (baked from our atmospheric sky dome on each preset change)
     const pmrem = new THREE.PMREMGenerator(renderer);
-    const envTex = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-    scene.environment = envTex;
-    pmrem.dispose();
 
     const camera = new THREE.PerspectiveCamera(
       52,
@@ -427,25 +426,52 @@ export const Twin3DSpeedView: React.FC<Twin3DViewProps> = ({
     const sunOffset = new THREE.Vector3(initP.sunDir[0], initP.sunDir[1], initP.sunDir[2]).multiplyScalar(120);
     sunLight.position.copy(sunOffset);
     sunLight.castShadow = !isSoftwareGl;
-    sunLight.shadow.mapSize.set(1024, 1024);
     sunLight.shadow.camera.near = 10;
     sunLight.shadow.camera.far = 360;
-    const d = 90;
-    sunLight.shadow.camera.left = -d;
-    sunLight.shadow.camera.right = d;
-    sunLight.shadow.camera.top = d;
-    sunLight.shadow.camera.bottom = -d;
     sunLight.shadow.bias = -0.0005;
     sunLight.shadow.normalBias = 0.02;
+    function applyShadowQuality() {
+      if (isSoftwareGl) return;
+      const high = perfRef.current === 'high';
+      const size = high ? 2048 : 1024;
+      const extent = high ? 78 : 90;
+      if (sunLight.shadow.mapSize.x !== size) {
+        sunLight.shadow.mapSize.set(size, size);
+        if (sunLight.shadow.map) {
+          sunLight.shadow.map.dispose();
+          sunLight.shadow.map = null;
+        }
+      }
+      const cam = sunLight.shadow.camera;
+      cam.left = -extent;
+      cam.right = extent;
+      cam.top = extent;
+      cam.bottom = -extent;
+      cam.updateProjectionMatrix();
+    }
+    applyShadowQuality();
     scene.add(sunLight);
     scene.add(sunLight.target);
 
     const hemiLight = new THREE.HemisphereLight(initP.hemiSky, initP.hemiGround, initP.hemiIntensity);
     scene.add(hemiLight);
 
-    // Ocean + sky dome
+    // P1 ocean + atmospheric sky dome + far-ocean ring skirt
     const ocean = createOceanSystem(!isSoftwareGl);
-    scene.add(ocean.skyMesh, ocean.mesh);
+    scene.add(ocean.skyMesh, ocean.mesh, ocean.farMesh);
+
+    // Sky-matched IBL: bake PMREM directly from the live sky dome material
+    const envScene = new THREE.Scene();
+    const envSphereGeo = new THREE.SphereGeometry(50, 32, 16);
+    const envSphere = new THREE.Mesh(envSphereGeo, ocean.skyMesh.material);
+    envScene.add(envSphere);
+    let envRT: THREE.WebGLRenderTarget | null = null;
+    function refreshSkyEnv() {
+      const next = pmrem.fromScene(envScene, 0.03);
+      if (envRT) envRT.dispose();
+      envRT = next;
+      scene.environment = next.texture;
+    }
 
     // Real chart terrain, seamarks and OpenSeaMap chart texture overlay (NO fake decorative islands)
     const chartTerrainGroup = new THREE.Group();
@@ -466,6 +492,8 @@ export const Twin3DSpeedView: React.FC<Twin3DViewProps> = ({
 
     // Ownship procedural USV rig
     const usv = createUsvModel();
+    // P1: merge static body meshes by material (~50 fewer draw calls; animated parts & GLB import unaffected)
+    const usvBatch = batchUsvStaticMeshes(usv);
     scene.add(usv.root);
     loadGlbFnRef.current = usv.loadCustomGlb;
     exportGlbFnRef.current = usv.exportCurrentGlb;
@@ -845,6 +873,7 @@ export const Twin3DSpeedView: React.FC<Twin3DViewProps> = ({
 
     function applyEnvironmentPreset(preset: TwinEnvPreset) {
       const p = ocean.applyPreset(preset);
+      refreshSkyEnv();
       scene.background = new THREE.Color(p.fogColor);
       if (scene.fog instanceof THREE.FogExp2) {
         scene.fog.color.set(p.fogColor);
@@ -908,10 +937,15 @@ export const Twin3DSpeedView: React.FC<Twin3DViewProps> = ({
             vis.smoothHdg += dh * smoothA;
           }
         }
-        const bobScale = t.kind === 'fish_cage' ? 0.22 : t.kind === 'buoy_array' || t.kind === 'net_marker' ? 0.55 : 0.4;
-        const bob = sampleOceanHeight(vis.smoothX, vis.smoothZ, elapsedS, waveHs) * bobScale;
-        vis.mesh.position.set(vis.smoothX, bob, vis.smoothZ);
-        nedPoseToThreeQuat({ heading_rad: vis.smoothHdg }, _tgtQuat);
+        const bobScale = t.kind === 'fish_cage' ? 0.25 : t.kind === 'buoy_array' || t.kind === 'net_marker' ? 0.62 : 0.45;
+        const tSurf = sampleOceanSurface(vis.smoothX, vis.smoothZ, elapsedS, _surfTgt);
+        vis.mesh.position.set(vis.smoothX, tSurf.height * bobScale, vis.smoothZ);
+        const tFwdX = Math.sin(vis.smoothHdg), tFwdZ = -Math.cos(vis.smoothHdg);
+        const tRgtX = Math.cos(vis.smoothHdg), tRgtZ = Math.sin(vis.smoothHdg);
+        const tilt = bobScale * 1.25;
+        const tPitch = Math.atan(tSurf.slopeX * tFwdX + tSurf.slopeZ * tFwdZ) * 0.6 * tilt;
+        const tRoll = -Math.atan(tSurf.slopeX * tRgtX + tSurf.slopeZ * tRgtZ) * 0.65 * tilt;
+        nedPoseToThreeQuat({ heading_rad: vis.smoothHdg, pitch_rad: tPitch, roll_rad: tRoll }, _tgtQuat);
         vis.mesh.quaternion.copy(_tgtQuat);
 
         // Animate flashing beacon lamps (IALA Special Mark yellow Fl(2) on net_marker / buoy_array)
@@ -1169,6 +1203,7 @@ export const Twin3DSpeedView: React.FC<Twin3DViewProps> = ({
         appliedPerf = perfRef.current;
         dprScale = 1;
         applyRenderScale();
+        applyShadowQuality();
         emaFrameMs = 16.7;
         lastGovMs = now + 800;
       }
@@ -1216,11 +1251,13 @@ export const Twin3DSpeedView: React.FC<Twin3DViewProps> = ({
       const own = snap.ownship;
       const snapAgeReal = (now - snapArrivalRef.current) / 1000;
       const ageSim = snapAgeReal > 0.6 ? 0 : Math.max(0, Math.min(0.5, snapAgeReal * simRateRef.current));
+      const ownHdg = own.heading_rad + own.yaw_rate_rads * ageSim;
       const ownNorth = own.north_m + Math.cos(own.cog_rad) * own.sog_ms * ageSim;
       const ownEast = own.east_m + Math.sin(own.cog_rad) * own.sog_ms * ageSim;
-      _targetOwnPos.set(ownEast, -own.down_m, -ownNorth);
-      const bob = sampleOceanHeight(_targetOwnPos.x, _targetOwnPos.z, elapsedS, snap.env.wave_hs_m) * 0.45;
-      _targetOwnPos.y += bob;
+      const ownX = ownEast, ownZ = -ownNorth;
+      // P1: exact GPU wave surface -> vertical elevation + wave-slope pitch/roll
+      const ownSurf = sampleOceanSurface(ownX, ownZ, elapsedS, _surfOwn);
+      _targetOwnPos.set(ownX, -own.down_m + ownSurf.height, ownZ);
       const ownDx = _targetOwnPos.x - _interpOwnPos.x;
       const ownDz = _targetOwnPos.z - _interpOwnPos.z;
       const posAlpha = 1 - Math.exp(-dt * 16);
@@ -1230,11 +1267,15 @@ export const Twin3DSpeedView: React.FC<Twin3DViewProps> = ({
         _interpOwnPos.lerp(_targetOwnPos, posAlpha);
       }
 
+      const ownFwdX = Math.sin(ownHdg), ownFwdZ = -Math.cos(ownHdg);
+      const ownRgtX = Math.cos(ownHdg), ownRgtZ = Math.sin(ownHdg);
+      const wavePitch = Math.atan(ownSurf.slopeX * ownFwdX + ownSurf.slopeZ * ownFwdZ) * 0.55;
+      const waveRoll = -Math.atan(ownSurf.slopeX * ownRgtX + ownSurf.slopeZ * ownRgtZ) * 0.6;
       nedPoseToThreeQuat(
         {
-          heading_rad: own.heading_rad + own.yaw_rate_rads * ageSim,
-          pitch_rad: own.pitch_rad,
-          roll_rad: own.roll_rad,
+          heading_rad: ownHdg,
+          pitch_rad: own.pitch_rad + wavePitch,
+          roll_rad: own.roll_rad + waveRoll,
         },
         _targetOwnQuat
       );
@@ -1325,6 +1366,7 @@ export const Twin3DSpeedView: React.FC<Twin3DViewProps> = ({
           perfStatsEl.dataset.triangles = String(statTris);
           perfStatsEl.dataset.dpr = currentPixelRatio.toFixed(3);
           perfStatsEl.dataset.dprScale = dprScale.toFixed(3);
+          perfStatsEl.dataset.usvMeshes = `${usvBatch.after}/${usvBatch.before}`;
         }
       }
 
@@ -1338,6 +1380,7 @@ export const Twin3DSpeedView: React.FC<Twin3DViewProps> = ({
       else frameId = requestAnimationFrame(tick);
     }
 
+    applyEnvironmentPreset(envPresetRef.current);
     applyRenderScale();
     if (!isSoftwareGl) {
       renderer.compile(scene, camera);
@@ -1358,7 +1401,9 @@ export const Twin3DSpeedView: React.FC<Twin3DViewProps> = ({
       ocean.dispose();
       usv.dispose();
       debugLayers.dispose();
-      envTex.dispose();
+      if (envRT) envRT.dispose();
+      pmrem.dispose();
+      envSphereGeo.dispose();
       renderer.dispose();
       if (renderer.domElement.parentNode === container) {
         container.removeChild(renderer.domElement);
