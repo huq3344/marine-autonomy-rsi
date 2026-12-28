@@ -34,6 +34,20 @@ const TS_CHUNK = 8;
 interface Elite { gene: Gene; reward: number; gen: number }
 interface ArchiveItem { sc: Spec; addedGen: number; uses: number }
 
+// Protocol v6.1 broad-random generalization parameters.
+// Seed bands are strictly disjoint from: train fresh (<81M), sealed blind (~41M), legacy 3,600 test [300M,400M).
+export const BROAD_TRAIN_SEED_MIN = 860_000_000;
+export const BROAD_TRAIN_SEED_SPAN = 99_000_000; // [860M, 959M)
+export const OOD_V6_SEED_MIN = 150_000_000;
+export const OOD_V6_SEED_SPAN = 140_000_000; // [150M, 290M)
+export const BROAD_INTENSITY_MIN = 0.30;
+export const BROAD_INTENSITY_MAX = 0.72;
+export const DEFAULT_OOD_N_V6_1 = 120;
+
+export function oodIntensityAt(oi: number): number {
+  return Number((BROAD_INTENSITY_MIN + ((oi * 37) % 100) / 100 * (BROAD_INTENSITY_MAX - BROAD_INTENSITY_MIN)).toFixed(4));
+}
+
 interface Meta {
   initialized: boolean;
   running: boolean;
@@ -43,6 +57,7 @@ interface Meta {
   protocolVersion: number;
   bridgeBuildId?: string;
   oodN: number;
+  oodV6_1Upgraded?: boolean;
   oodQueue: Array<{ label: string; gene: Gene; blindResIdx: number; isIncumbent: boolean }>;
   oodBi: number;
   oodSi: number;
@@ -126,10 +141,10 @@ function initialMeta(): Meta {
     consecutiveReject: 0,
     famWeights: FAMILIES.map(() => 1),
     elites: [{ gene: { ...champion }, reward: 0, gen: 0 }],
-    cfg: { pop: 8, trainN: 24, valN: 200, sliceEpisodes: 3, usv30Monitor: true, oodN: 60 },
+    cfg: { pop: 8, trainN: 24, valN: 200, sliceEpisodes: 3, usv30Monitor: true, oodN: DEFAULT_OOD_N_V6_1 },
     protocolVersion: 6,
     bridgeBuildId: '',
-    oodN: 60, oodQueue: [], oodBi: 0, oodSi: 0, oodPer: [], oodResults: [], lastOodGate: null,
+    oodN: DEFAULT_OOD_N_V6_1, oodQueue: [], oodBi: 0, oodSi: 0, oodPer: [], oodResults: [], lastOodGate: null,
     blindStage: 'incumbent', blindCands: [], blindBi: 0, blindIncPer: [],
     blindPrePer: [], blindFinalIdx: [], blindFinalPer: [],
     blindResultsFinal: [], blindPassed: [], lastBlindGate: null,
@@ -268,6 +283,26 @@ export class RsiTrainer {
         merged.oodQueue = []; merged.oodBi = 0; merged.oodSi = 0; merged.oodPer = []; merged.oodResults = [];
       }
       merged.blindBiSchemaFixed = true;
+    }
+    // Protocol v6.1 one-time upgrade: OOD 60 -> 120 scenarios at intensity 0.30..0.72 on disjoint seeds
+    // [150M,290M), plus hard 0-collision / 0-fence candidate cap in OOD gate, and broad-random train slots.
+    if (!merged.oodV6_1Upgraded) {
+      merged.cfg = { ...merged.cfg, oodN: DEFAULT_OOD_N_V6_1 };
+      if (merged.phase !== 'ood') merged.oodN = DEFAULT_OOD_N_V6_1;
+      if (merged.phase === 'train' || merged.phase === 'blind' || merged.phase === 'prepare') {
+        merged.phase = 'prepare';
+        merged.blindStage = 'incumbent'; merged.blindBi = 0;
+        merged.si = 0; merged.ci = 0;
+        merged.blindCands = []; merged.blindPrePer = []; merged.blindFinalIdx = []; merged.blindFinalPer = [];
+        merged.blindResultsFinal = []; merged.blindPassed = []; merged.lastBlindGate = null;
+      }
+      merged.oodV6_1Upgraded = true;
+      merged.lessons = [{
+        id: `v61-${Date.now()}`, gen: merged.generation, ts: new Date().toISOString(), kind: 'system',
+        title: '泛化训练升级 v6.1：随机训练槽对齐强度 0.30–0.72 + OOD 120 局 + 候选 OOD 0 碰撞/0 越界硬门控（独立种子段防泄漏）',
+        text: '训练集新增广随机槽（强度 0.30–0.72，adversarial/jitter 各半，9 族低差异混合），种子严格落在 [860M,959M)；滚动 OOD 改为 120 局、强度 0.30–0.72、种子落在 [150M,290M)（与 3,600 验收基准 [300M,400M) 种子段完全分离，不拿测试题训练）；候选晋升要求 OOD 上 OBB 船体碰撞局数=0 且越界局数=0，同时保留相对现任碰撞/越界/安全/有效任务/效用非劣约束。当前未完成代从 prepare 干净重启一次使新分布立即生效。',
+        tag: 'broad-ood-v6.1',
+      }, ...(Array.isArray(merged.lessons) ? merged.lessons : [])].slice(0, 160);
     }
     if (!Number.isFinite(merged.blindBi)) merged.blindBi = 0;
     if (merged.usv30Last && (merged.usv30Last as any).voyage_eligible == null) merged.usv30Last = null;
@@ -494,7 +529,7 @@ export class RsiTrainer {
     }
 
     if (m.phase === 'ood') {
-      const oodN = m.oodN || 60;
+      const oodN = m.oodN || DEFAULT_OOD_N_V6_1;
       const sensorOffset = oodSensorOffset(m.generation);
       while (ran < maxEp && (Date.now() - tSlice) < m.sliceBudgetMs) {
         if (m.oodBi >= m.oodQueue.length) {
@@ -547,9 +582,26 @@ export class RsiTrainer {
     }
 
     const remN = targetTrainN - trainSpecs.length;
-    const nMut = Math.round(remN * 0.35);
-    const nFresh = remN - nMut;
+    // Half of remaining slots go to broad-random 0.30..0.72 intensity training (aligned with the
+    // generalization benchmark distribution, on a strictly disjoint fresh seed band).
+    const nBroad = Math.max(6, Math.round(remN * 0.5));
+    const restN = Math.max(0, remN - nBroad);
+    const nMut = Math.round(restN * 0.6);
+    const nFresh = restN - nMut;
     const pickFamily = (r: RNG) => this.pickFamily(r, m.famWeights);
+
+    for (let k = 0; k < nBroad; k++) {
+      const fam = FAMILIES[(k * 5 + Math.floor(k / 9) + m.generation) % FAMILIES.length];
+      const seed = BROAD_TRAIN_SEED_MIN + ((m.generation * 3_100_037 + k * 104_729) % BROAD_TRAIN_SEED_SPAN);
+      const intensity = Number((BROAD_INTENSITY_MIN + rng.next() * (BROAD_INTENSITY_MAX - BROAD_INTENSITY_MIN)).toFixed(4));
+      const mode = (k + m.generation) % 2 === 0 ? 'adversarial' : 'jitter';
+      const base = generateScenario(fam, seed, { tag: `g${m.generation}_broad_base`, gen: -1 });
+      const sc = mutateScenario(base, seed + 977, intensity, mode);
+      sc.id = `broadrand-g${m.generation}-${k}-${fam}`;
+      sc.family = fam;
+      sc.lineage = { seed, gen: m.generation, tag: `broad_random_i${Math.round(intensity * 100)}_${mode}` };
+      trainSpecs.push(sc);
+    }
 
     for (let i = 0; i < nFresh; i++) {
       const fam = pickFamily(rng);
@@ -642,12 +694,13 @@ export class RsiTrainer {
     const hit = this.oodCache.get(key);
     if (hit) return hit;
     const fam = FAMILIES[(oi * 7 + gen) % FAMILIES.length];
-    const seed = Math.floor(150_000_000 + ((gen * 1_000_003 + oi * 104_729) % 690_000_000));
-    const base = generateScenario(fam, seed, { tag: 'rolling_ood_v6', gen: -1 });
-    const sc = mutateScenario(base, seed + 977, 0.36 + (oi % 4) * 0.07, oi % 2 === 0 ? 'adversarial' : 'jitter');
-    sc.id = `oodv6-g${gen}-${oi}-${fam}`;
+    const seed = OOD_V6_SEED_MIN + ((gen * 1_000_003 + oi * 104_729) % OOD_V6_SEED_SPAN);
+    const intensity = oodIntensityAt(oi);
+    const base = generateScenario(fam, seed, { tag: 'rolling_ood_v6_1', gen: -1 });
+    const sc = mutateScenario(base, seed + 977, intensity, oi % 2 === 0 ? 'adversarial' : 'jitter');
+    sc.id = `oodv61-g${gen}-${oi}-${fam}`;
     sc.family = fam;
-    sc.lineage = { seed, gen, tag: `rolling_ood_v6:${gen}` };
+    sc.lineage = { seed, gen, tag: `rolling_ood_v6_1_i${Math.round(intensity * 100)}` };
     if (this.oodCache.size > 400) this.oodCache.clear();
     this.oodCache.set(key, sc);
     return sc;
@@ -847,7 +900,7 @@ export class RsiTrainer {
       return;
     }
 
-    const oodN = Math.max(40, Math.min(120, Math.round(m.cfg.oodN ?? 60)));
+    const oodN = Math.max(40, Math.min(120, Math.round(m.cfg.oodN ?? DEFAULT_OOD_N_V6_1)));
     m.oodN = oodN;
     const oodQueue: Meta['oodQueue'] = [{ label: 'champion', gene: { ...m.champion }, blindResIdx: -1, isIncumbent: true }];
     for (const bp of survivors.slice(0, 2)) {
@@ -862,7 +915,7 @@ export class RsiTrainer {
 
   /** Final promotion gate (Protocol v6): sealed blind paired gain + v6 anti-parking overlay + USV-30 >=95% hard gate + rolling OOD non-inferiority. */
   private applyFinalDecisionV6(m: Meta): void {
-    const oodN = m.oodN || 60;
+    const oodN = m.oodN || DEFAULT_OOD_N_V6_1;
     let incOodIdx = -1;
     m.oodResults = [];
     for (let qi = 0; qi < m.oodQueue.length; qi++) {
@@ -879,7 +932,7 @@ export class RsiTrainer {
 
     const oodRan = incOodIdx >= 0 && m.oodResults.length >= 2;
     const oodSpecs = this.oodSpecArray(oodN, m.generation);
-    const oodReport: any = { checked: oodRan, n: oodN, generation: m.generation, sensor_seed_offset: oodSensorOffset(m.generation), seed_range_min: 150_000_000, candidates: [] as any[] };
+    const oodReport: any = { checked: oodRan, n: oodN, generation: m.generation, sensor_seed_offset: oodSensorOffset(m.generation), seed_range_min: OOD_V6_SEED_MIN, seed_range_max: OOD_V6_SEED_MIN + OOD_V6_SEED_SPAN, intensity_range: [BROAD_INTENSITY_MIN, BROAD_INTENSITY_MAX], max_cand_collision_ep: 0, max_cand_fence_ep: 0, candidates: [] as any[] };
 
     const eligible: Array<{ bp: NonNullable<Meta['blindPassed']>[number]; ur: NonNullable<Meta['usvResults']>[number] }> = [];
     for (const bp of m.blindPassed) {
@@ -894,7 +947,7 @@ export class RsiTrainer {
         if (qi >= 0 && candPer.length === oodN) {
           const champOodPer = (m.oodPer[incOodIdx] ?? []).slice(0, oodN);
           const st = pairedBlindStats(champOodPer, candPer, oodSpecs);
-          const og = oodPromotionGate(champOodPer, candPer, st.meanDiffValScore);
+          const og = oodPromotionGate(champOodPer, candPer, st.meanDiffValScore, 0, 0);
           const famOk = st.familySafetyRegressions === 0 && st.safetyNotWorse;
           oodOk = og.pass && famOk;
           const item = { label: bp.label, pass: oodOk, mean_diff_valScore: st.meanDiffValScore, net_goal_gain: st.netGoalGain, family_safety_regressions: st.familySafetyRegressions, safety_not_worse: st.safetyNotWorse, reasons: [...og.reasons, ...(famOk ? [] : ['OOD 场景族安全或总体安全回归'])], champ_v6: og.champ, cand_v6: og.cand };
@@ -1111,7 +1164,7 @@ export class RsiTrainer {
     const activeMs = meta.running && meta.runningSinceMs ? (meta.trainingWallMs + (now - meta.runningSinceMs)) : meta.trainingWallMs;
     const cfg = {
       pop: meta.cfg.pop, trainN: meta.cfg.trainN, valN: meta.cfg.valN, sliceEpisodes: meta.cfg.sliceEpisodes, usv30Monitor: meta.cfg.usv30Monitor,
-      oodN: meta.cfg.oodN ?? 60,
+      oodN: meta.cfg.oodN ?? DEFAULT_OOD_N_V6_1,
     };
     // Phase total episodes estimate for progress bar
     let phaseDone = 0, phaseTotal = 1, label = meta.phase;
@@ -1124,7 +1177,7 @@ export class RsiTrainer {
       else { phaseDone = meta.blindBi * (bn - coreN) + (meta.si - coreN); phaseTotal = Math.max(1, meta.blindFinalIdx.length * (bn - coreN)); label = `密封盲测决赛复核 (${meta.si}/${bn})`; }
     }
     else if (meta.phase === 'usv30') { phaseDone = meta.usvIdx * 30 + meta.si; phaseTotal = Math.max(30, meta.usvQueue.length * 30); label = `USV-30 有效航次≥95% 硬门槛核验 (${meta.usvIdx}/${meta.usvQueue.length || 1} 组)`; }
-    else if (meta.phase === 'ood') { const on = meta.oodN || 60; phaseDone = meta.oodBi * on + meta.oodSi; phaseTotal = Math.max(1, (meta.oodQueue.length || 1) * on); label = `滚动外分布(OOD)泛化核验 G${meta.generation} (${meta.oodBi}/${meta.oodQueue.length || 1} 组)`; }
+    else if (meta.phase === 'ood') { const on = meta.oodN || DEFAULT_OOD_N_V6_1; phaseDone = meta.oodBi * on + meta.oodSi; phaseTotal = Math.max(1, (meta.oodQueue.length || 1) * on); label = `滚动外分布(OOD)泛化核验 G${meta.generation} (${meta.oodBi}/${meta.oodQueue.length || 1} 组)`; }
     else if (meta.phase === 'prepare') { label = '准备下一代场景批次'; phaseDone = 0; phaseTotal = 1; }
     else if (meta.phase === 'finalize') { label = '生成经验总结并准备 GitHub 同步'; }
 
@@ -1251,7 +1304,7 @@ export class RsiTrainer {
           valN: newValN,
           sliceEpisodes: clampInt(body.sliceEpisodes, 1, 20, m.cfg.sliceEpisodes),
           usv30Monitor: body.usv30Monitor === undefined ? m.cfg.usv30Monitor : !!body.usv30Monitor,
-          oodN: clampInt(body.oodN, 40, 120, m.cfg.oodN ?? 60),
+          oodN: clampInt(body.oodN, 40, 120, m.cfg.oodN ?? DEFAULT_OOD_N_V6_1),
         };
         m.autoSliceEpisodes = m.cfg.sliceEpisodes;
         await this.saveMeta(m);

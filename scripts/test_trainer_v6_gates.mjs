@@ -29,7 +29,11 @@ await esbuild.build({
   }],
 });
 
-const { RsiTrainer, geneKeyOf } = await import(pathToFile(outFile));
+const {
+  RsiTrainer, geneKeyOf,
+  BROAD_TRAIN_SEED_MIN, BROAD_TRAIN_SEED_SPAN, OOD_V6_SEED_MIN, OOD_V6_SEED_SPAN,
+  BROAD_INTENSITY_MIN, BROAD_INTENSITY_MAX, DEFAULT_OOD_N_V6_1, oodIntensityAt,
+} = await import(pathToFile(outFile));
 const { perMaskV6, v6FromMasks, meetsUsv30VoyageGate, blindV6Overlay, oodPromotionGate, MIN_VOYAGE_COMPLETION_RATE } =
   await import(pathToFile(path.join(root, 'dist_test', 'v6_unit', 'v6_metrics.mjs')));
 const { maskFromOutcome } = await import(pathToFile(path.join(root, 'dist_test', 'v6_unit', 'blind_bench.mjs')));
@@ -260,6 +264,73 @@ function mkUsvS(ev, safety, strict, colEp = 0, fenceEp = 0) {
   await trRun.runBoundedSlice(m);
   ok('blind final completes via blindBi bound and leaves blind phase without hanging',
     m.phase !== 'blind' && Number.isFinite(m.si));
+}
+
+// 9. Protocol v6.1: broad-random train distribution + disjoint OOD seeds + hard 0-collision OOD gate
+{
+  const okMask = 1 | 2 | 4 | 128 | 256 | 512;
+  const col1 = okMask | 16; // OBB hull collision bit
+  const fence1 = okMask | 32; // OBB hull fence breach bit
+  const champ2Col = Array(40).fill(okMask).map((v, i) => (i < 2 ? col1 : v));
+  const cand1Col = Array(40).fill(okMask).map((v, i) => (i < 1 ? col1 : v));
+  const gBetterButOneCol = oodPromotionGate(champ2Col, cand1Col, 5, 0, 0);
+  ok('v6.1 hard OOD cap rejects candidate with 1 collision even when better than 2-collision incumbent',
+    !gBetterButOneCol.pass && gBetterButOneCol.reasons.some(r => r.includes('绝对船体碰撞局数超硬上限')));
+  const candFence = Array(40).fill(okMask).map((v, i) => (i < 1 ? fence1 : v));
+  ok('v6.1 hard OOD cap rejects candidate with any fence breach or collision (0 collision/0 fence required)',
+    !oodPromotionGate(Array(40).fill(okMask), candFence, 5, 0, 0).pass &&
+    oodPromotionGate(Array(40).fill(okMask), Array(40).fill(okMask), 0.2, 0, 0).pass);
+
+  // Seed band disjointness and intensity spread across 40 generations x 120 OOD scenarios
+  const { ctx } = makeMockCtx();
+  const tr = new RsiTrainer(ctx, {});
+  let minI = 1, maxI = 0, allBandsOk = true;
+  for (let gen = 13; gen < 53; gen++) {
+    for (let oi = 0; oi < DEFAULT_OOD_N_V6_1; oi++) {
+      const s = tr.oodSpecAt(oi, gen);
+      const sd = s.lineage.seed;
+      if (sd < OOD_V6_SEED_MIN || sd >= OOD_V6_SEED_MIN + OOD_V6_SEED_SPAN ||
+          (sd >= 300_000_000 && sd < 400_000_000) ||
+          (sd >= BROAD_TRAIN_SEED_MIN && sd < BROAD_TRAIN_SEED_MIN + BROAD_TRAIN_SEED_SPAN) || sd < 100_000_000) {
+        allBandsOk = false;
+      }
+      const inten = oodIntensityAt(oi);
+      minI = Math.min(minI, inten); maxI = Math.max(maxI, inten);
+      if (!s.lineage.tag.includes(`i${Math.round(inten * 100)}`)) allBandsOk = false;
+    }
+  }
+  ok('v6.1 rolling OOD seeds strictly in [150M,290M) disjoint from 3,600 test [300M,400M) and broad train band',
+    allBandsOk && OOD_V6_SEED_MIN + OOD_V6_SEED_SPAN <= 300_000_000);
+  ok('v6.1 OOD intensity spans full 0.30-0.72 range (no longer capped at 0.57)',
+    minI >= BROAD_INTENSITY_MIN - 1e-9 && maxI >= BROAD_INTENSITY_MAX - 0.01 && minI <= BROAD_INTENSITY_MIN + 0.01);
+
+  // Fresh prepareGeneration includes broad-random 0.30..0.72 train slots on disjoint [860M,959M) seeds
+  const m = await tr.loadMeta();
+  m.generation = 20; m.cfg.trainN = 24; m.hardArchiveCount = 0;
+  await tr.prepareGeneration(m);
+  const specs = await tr.loadChunked('ts:', m.trainCount, 8);
+  const broad = specs.filter(s => s.lineage?.tag?.startsWith('broad_random_i'));
+  const broadSeedsUnique = new Set(broad.map(s => s.lineage.seed)).size === broad.length;
+  const broadSeedsValid = broad.every(s => s.lineage.seed >= BROAD_TRAIN_SEED_MIN &&
+    s.lineage.seed < BROAD_TRAIN_SEED_MIN + BROAD_TRAIN_SEED_SPAN &&
+    !(s.lineage.seed >= 300_000_000 && s.lineage.seed < 400_000_000));
+  const broadIntensOk = broad.every(s => {
+    const mm = s.lineage.tag.match(/^broad_random_i(\d+)_(adversarial|jitter)$/);
+    return mm && Number(mm[1]) >= 30 && Number(mm[1]) <= 72;
+  });
+  const famsCovered = new Set(broad.map(s => s.family)).size;
+  ok('prepareGeneration injects >=6 broad-random slots (9-family coverage, unique disjoint seeds in [860M,959M), intensity 0.30..0.72)',
+    broad.length >= 6 && broadSeedsUnique && broadSeedsValid && broadIntensOk && famsCovered === Math.min(broad.length, 9));
+
+  // loadMeta one-time v6.1 migration upgrades stored oodN 60 -> 120 and is idempotent
+  const { ctx: ctxOld, store: storeOld } = makeMockCtx({ state: { ...structuredClone(m), protocolVersion: 6, bridgeBuildId: tr.getBridge().buildId, cfg: { ...m.cfg, oodN: 60 }, oodN: 60, phase: 'train', oodV6_1Upgraded: false } });
+  const trUp = new RsiTrainer(ctxOld, {});
+  const mUp = await trUp.loadMeta();
+  storeOld.set('state', structuredClone(mUp));
+  const mUp2 = await trUp.loadMeta();
+  ok('v6.1 loadMeta upgrades stored cfg.oodN from 60 to 120 once without repeated resets',
+    mUp.cfg.oodN === DEFAULT_OOD_N_V6_1 && mUp.oodN === DEFAULT_OOD_N_V6_1 && mUp.oodV6_1Upgraded === true &&
+    mUp.lessons.some(l => l.tag === 'broad-ood-v6.1') && mUp2.phase === mUp.phase);
 }
 
 console.log(`\nALL ${checks.length} TRAINER V6 GATE CHECKS PASSED`);

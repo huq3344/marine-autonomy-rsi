@@ -88,9 +88,17 @@ export function blindV6Overlay(champPer: number[], candPer: number[]): V6Overlay
 }
 
 /** Rolling out-of-distribution (OOD) non-inferiority gate: fresh scenarios + fresh noise seeds. */
-export function oodPromotionGate(champPer: number[], candPer: number[], meanDiffValScore: number): V6OverlayDecision & { champ: ReturnType<typeof v6FromMasks>; cand: ReturnType<typeof v6FromMasks> } {
+export function oodPromotionGate(
+  champPer: number[],
+  candPer: number[],
+  meanDiffValScore: number,
+  maxCandCollisionEp = 0,
+  maxCandFenceEp = 0,
+): V6OverlayDecision & { champ: ReturnType<typeof v6FromMasks>; cand: ReturnType<typeof v6FromMasks> } {
   const c = v6FromMasks(champPer), d = v6FromMasks(candPer);
   const reasons: string[] = [];
+  if (d.colEp > maxCandCollisionEp) reasons.push(`OOD 候选绝对船体碰撞局数超硬上限（${d.colEp} > ${maxCandCollisionEp}）`);
+  if (d.fenceEp > maxCandFenceEp) reasons.push(`OOD 候选绝对船体越界局数超硬上限（${d.fenceEp} > ${maxCandFenceEp}）`);
   if (d.colEp > c.colEp) reasons.push(`OOD 船体碰撞局数增加（${d.colEp} > ${c.colEp}）`);
   if (d.fenceEp > c.fenceEp) reasons.push(`OOD 船体越界局数增加（${d.fenceEp} > ${c.fenceEp}）`);
   if (d.safety < c.safety) reasons.push(`OOD 安全通过局数低于现任（${d.safety} < ${c.safety}）`);
