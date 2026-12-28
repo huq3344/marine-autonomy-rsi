@@ -51,7 +51,8 @@ import {
   rebuildNoGoZonesGroup,
   rebuildWaypointsGroup,
 } from '@usv/twin3d/trafficModels';
-import { rebuildChartTerrainGroup, rebuildSeamarkGroup, createSeaChartOverlay } from './chartOverlay3D';
+import { rebuildChartTerrainGroup, rebuildSeamarkGroup, createSeaChartOverlay, disposeSeamarkGroup } from './chartOverlay3D';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { createUsvModel } from '@usv/twin3d/usvModel';
 import {
   computeTwinRadarEcho,
@@ -127,14 +128,130 @@ const _tgtQuat = new THREE.Quaternion();
 interface TargetVisual {
   mesh: THREE.Group;
   beacons: Array<{ mat: THREE.MeshBasicMaterial; baseColor: THREE.Color; isHalo: boolean }>;
+  /** Per-instance cloned materials (beacon flashes / AIS ghost fade) disposed on removal */
+  ownMats: THREE.Material[];
   radarBlob: THREE.Mesh;
   radarBlobMat: THREE.MeshBasicMaterial;
   aisPulse: THREE.Mesh;
   aisPulseMat: THREE.MeshBasicMaterial;
   kind: string;
   lengthM: number;
+  beamM: number;
+  isGhost: boolean;
   labelEl: HTMLDivElement;
   phase: number;
+  smoothX: number;
+  smoothZ: number;
+  smoothHdg: number;
+  placed: boolean;
+  labelStyleKey: string;
+  labelText: string;
+  labelVisible: boolean;
+  lastX: number;
+  lastY: number;
+}
+
+interface TargetProto {
+  group: THREE.Group;
+  geometries: THREE.BufferGeometry[];
+  materials: THREE.Material[];
+}
+
+// Shared ring geometries for radar blob / AIS pulse (one allocation for all targets)
+const TARGET_BLOB_GEO = new THREE.RingGeometry(0.45, 1.0, 28);
+TARGET_BLOB_GEO.rotateX(-Math.PI / 2);
+const TARGET_PULSE_GEO = new THREE.RingGeometry(0.84, 1.0, 32);
+TARGET_PULSE_GEO.rotateX(-Math.PI / 2);
+
+/**
+ * Builds a reusable prototype for one vessel kind/size:
+ * static child meshes are baked into merged geometries bucketed by material
+ * (cargo ship: ~25-40 meshes -> ~6 draw calls). Beacon meshes stay individual
+ * because their materials flash per instance; every instance clones materials
+ * for beacons (and for AIS ghost transparency) while sharing geometry.
+ */
+function buildTargetPrototype(kind: string, lengthM: number, beamM: number): TargetProto {
+  const raw = buildTargetVesselMesh(kind as any, lengthM, beamM);
+  raw.updateMatrixWorld(true);
+
+  const materials: THREE.Material[] = [];
+  const seenMats = new Set<THREE.Material>();
+  const geometries: THREE.BufferGeometry[] = [];
+  const proto = new THREE.Group();
+  proto.name = `target_proto_${kind}`;
+
+  const buckets = new Map<THREE.Material, THREE.BufferGeometry[]>();
+  const beaconMeshes: THREE.Mesh[] = [];
+  raw.traverse((o) => {
+    const m = o as THREE.Mesh;
+    if (!m.isMesh) return;
+    const mat = (Array.isArray(m.material) ? m.material[0] : m.material) as THREE.Material;
+    if (!seenMats.has(mat)) {
+      seenMats.add(mat);
+      materials.push(mat);
+    }
+    const role = m.userData?.beaconRole;
+    if (role === 'net_beacon' || role === 'beacon_halo') {
+      beaconMeshes.push(m);
+      return;
+    }
+    const g = m.geometry.index ? m.geometry.toNonIndexed() : m.geometry.clone();
+    g.applyMatrix4(m.matrixWorld);
+    for (const name of Object.keys(g.attributes)) {
+      if (name !== 'position' && name !== 'normal') g.deleteAttribute(name);
+    }
+    if (!g.attributes.normal) g.computeVertexNormals();
+    let arr = buckets.get(mat);
+    if (!arr) {
+      arr = [];
+      buckets.set(mat, arr);
+    }
+    arr.push(g);
+  });
+
+  // Raw non-beacon geometries are no longer needed (cloned/merged above)
+  raw.traverse((o) => {
+    const m = o as THREE.Mesh;
+    if (!m.isMesh) return;
+    const role = m.userData?.beaconRole;
+    if (role === 'net_beacon' || role === 'beacon_halo') return;
+    m.geometry.dispose();
+  });
+
+  for (const [mat, geos] of buckets.entries()) {
+    let merged: THREE.BufferGeometry | null = null;
+    if (geos.length === 1) {
+      merged = geos[0];
+    } else {
+      merged = mergeGeometries(geos, false);
+      if (merged) geos.forEach((g) => g.dispose());
+    }
+    if (merged) {
+      merged.computeBoundingSphere();
+      proto.add(new THREE.Mesh(merged, mat));
+      geometries.push(merged);
+    } else {
+      for (const g of geos) {
+        proto.add(new THREE.Mesh(g, mat));
+        geometries.push(g);
+      }
+    }
+  }
+
+  // Beacon meshes: prototype carries the template material (never rendered directly);
+  // instances clone the material for flashing animation.
+  for (const b of beaconMeshes) {
+    const mesh = new THREE.Mesh(b.geometry, b.material as THREE.Material);
+    mesh.position.copy(b.position);
+    mesh.quaternion.copy(b.quaternion);
+    mesh.scale.copy(b.scale);
+    mesh.userData.beaconRole = b.userData.beaconRole;
+    mesh.userData.beaconKind = b.userData.beaconKind;
+    proto.add(mesh);
+    if (!geometries.includes(b.geometry)) geometries.push(b.geometry);
+  }
+
+  return { group: proto, geometries, materials };
 }
 
 function disposeGroupResources(obj: THREE.Object3D): void {
@@ -217,6 +334,32 @@ export const Twin3DSpeedView: React.FC<Twin3DViewProps> = ({
   perfRef.current = perfMode;
   const loadGlbFnRef = useRef<((url: string) => Promise<void>) | null>(null);
   const exportGlbFnRef = useRef<(() => Promise<ArrayBuffer>) | null>(null);
+  const perfStatsRef = useRef<HTMLDivElement>(null);
+
+  // P0: track snapshot arrival time + measured sim-time rate so the WebGL loop can
+  // extrapolate ownship/targets between 5Hz snapshots (and stay still when paused).
+  const snapArrivalRef = useRef<number>(performance.now());
+  const simRateRef = useRef<number>(1);
+  const prevSnapSimRef = useRef<{ snap: Twin3DSnapshot; simT: number } | null>(null);
+  useEffect(() => {
+    const nowMs = performance.now();
+    const prev = prevSnapSimRef.current;
+    if (!prev) {
+      prevSnapSimRef.current = { snap: snapshot, simT: snapshot.sim_time_s };
+      snapArrivalRef.current = nowMs;
+      simRateRef.current = 1;
+      return;
+    }
+    if (prev.snap === snapshot) return;
+    const dSim = snapshot.sim_time_s - prev.simT;
+    const dReal = (nowMs - snapArrivalRef.current) / 1000;
+    if (dReal > 0.02) {
+      if (dSim > 1e-4) simRateRef.current = Math.max(0.5, Math.min(12, dSim / dReal));
+      else simRateRef.current = 0; // paused / reset / replay seek: no extrapolation
+    }
+    snapArrivalRef.current = nowMs;
+    prevSnapSimRef.current = { snap: snapshot, simT: snapshot.sim_time_s };
+  }, [snapshot]);
 
   // Hotkey H toggles Zen/Cinema mode
   useEffect(() => {
@@ -246,7 +389,7 @@ export const Twin3DSpeedView: React.FC<Twin3DViewProps> = ({
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.05;
-    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
+    renderer.setPixelRatio(1);
     renderer.shadowMap.enabled = !isSoftwareGl;
     renderer.shadowMap.type = THREE.PCFShadowMap;
     renderer.setSize(container.clientWidth, container.clientHeight);
@@ -281,7 +424,8 @@ export const Twin3DSpeedView: React.FC<Twin3DViewProps> = ({
 
     // 3-point warm/cool outdoor maritime lighting rig
     const sunLight = new THREE.DirectionalLight(initP.sunColor, initP.sunIntensity);
-    sunLight.position.set(...initP.sunDir).multiplyScalar(120);
+    const sunOffset = new THREE.Vector3(initP.sunDir[0], initP.sunDir[1], initP.sunDir[2]).multiplyScalar(120);
+    sunLight.position.copy(sunOffset);
     sunLight.castShadow = !isSoftwareGl;
     sunLight.shadow.mapSize.set(1024, 1024);
     sunLight.shadow.camera.near = 10;
@@ -294,6 +438,7 @@ export const Twin3DSpeedView: React.FC<Twin3DViewProps> = ({
     sunLight.shadow.bias = -0.0005;
     sunLight.shadow.normalBias = 0.02;
     scene.add(sunLight);
+    scene.add(sunLight.target);
 
     const hemiLight = new THREE.HemisphereLight(initP.hemiSky, initP.hemiGround, initP.hemiIntensity);
     scene.add(hemiLight);
@@ -312,14 +457,21 @@ export const Twin3DSpeedView: React.FC<Twin3DViewProps> = ({
     const wpGroup = new THREE.Group();
     const ngzGroup = new THREE.Group();
     scene.add(wpGroup, ngzGroup);
+    let lastWpRef: unknown = null;
     let lastWpKey = '';
+    let lastNgzRef: unknown = null;
     let lastNgzKey = '';
+    let lastSeamarksRef: unknown = null;
+    let lastSeamarksKey = '';
 
     // Ownship procedural USV rig
     const usv = createUsvModel();
     scene.add(usv.root);
     loadGlbFnRef.current = usv.loadCustomGlb;
     exportGlbFnRef.current = usv.exportCurrentGlb;
+    // P0: 3 nav PointLights force extra per-fragment light loops on every StandardMaterial;
+    // emissive lamp meshes + sprites keep the same look at a fraction of the shading cost.
+    for (const pl of usv.navPointLights) pl.visible = false;
 
     // Autopilot X-Ray debug layers
     const debugLayers = createDebugLayers();
@@ -370,6 +522,7 @@ export const Twin3DSpeedView: React.FC<Twin3DViewProps> = ({
     const FOAM_N = isSoftwareGl ? 1500 : 2800;
     const seaFoam = makeFoamPoints(FOAM_N, 1.55, 0.88);
     const seaFoamInit = new Uint8Array(FOAM_N);
+    let foamAlphaDirty = true;
 
     const WAKE_N = isSoftwareGl ? 1800 : 3400;
     const wakeFoam = makeFoamPoints(WAKE_N, 1.95, 0.95);
@@ -401,6 +554,7 @@ export const Twin3DSpeedView: React.FC<Twin3DViewProps> = ({
           fPos[k + 2] = cz + Math.sin(ang) * (4 + rr);
           seaFoamInit[i] = 1;
           fAlpha[i] = 0.5 + Math.random() * 0.5;
+          foamAlphaDirty = true;
         }
         const dx = fPos[k] - cx, dz = fPos[k + 2] - cz;
         if (dx * dx + dz * dz > R * R) {
@@ -412,7 +566,10 @@ export const Twin3DSpeedView: React.FC<Twin3DViewProps> = ({
         fPos[k + 1] = sampleOceanHeight(fPos[k], fPos[k + 2], elapsedS, waveHs) * 0.45 + 0.14;
       }
       seaFoam.geo.attributes.position.needsUpdate = true;
-      seaFoam.geo.attributes.aAlpha.needsUpdate = true;
+      if (foamAlphaDirty) {
+        seaFoam.geo.attributes.aAlpha.needsUpdate = true;
+        foamAlphaDirty = false;
+      }
 
       const speed = Math.max(sog, stw);
       const moveDist = Math.hypot(cx - prevOwnX, cz - prevOwnZ);
@@ -464,6 +621,170 @@ export const Twin3DSpeedView: React.FC<Twin3DViewProps> = ({
     // Traffic vessels pool keyed by id
     const targetVisuals = new Map<string, TargetVisual>();
 
+    // === P0 performance: target prototype cache, DPR governor, perf readout state ===
+    const targetProtos = new Map<string, TargetProto>();
+    let compilePending = false;
+    let emaFrameMs = 16.7;
+    let lastGovMs = performance.now() + 1500;
+    let dprScale = 1;
+    let currentPixelRatio = 1;
+    let particleAccum = 0;
+    let debugAccum = 0;
+    const perfStatsEl = perfStatsRef.current;
+    let statFrames = 0;
+    let statLastMs = performance.now();
+    let statCalls = 0;
+    let statTris = 0;
+
+    function scheduleCompile() {
+      if (isSoftwareGl || compilePending) return;
+      const ca = (renderer as unknown as { compileAsync?: (s: THREE.Scene, c: THREE.Camera) => Promise<unknown> }).compileAsync;
+      if (typeof ca !== 'function') return;
+      compilePending = true;
+      try {
+        Promise.resolve(ca.call(renderer, scene, camera))
+          .catch(() => undefined)
+          .finally(() => {
+            compilePending = false;
+            emaFrameMs = 16.7;
+            lastGovMs = performance.now() + 700;
+          });
+      } catch {
+        compilePending = false;
+      }
+    }
+
+    function getTargetProto(kind: string, lengthM: number, beamM: number): TargetProto {
+      const key = `${kind}:${Math.round(lengthM)}:${Math.round(beamM)}`;
+      let proto = targetProtos.get(key);
+      if (!proto) {
+        proto = buildTargetPrototype(kind, lengthM, beamM);
+        targetProtos.set(key, proto);
+        scheduleCompile();
+      }
+      return proto;
+    }
+
+    function disposeTargetVisual(vis: TargetVisual) {
+      scene.remove(vis.mesh);
+      for (const m of vis.ownMats) m.dispose();
+      scene.remove(vis.radarBlob);
+      scene.remove(vis.aisPulse);
+      vis.radarBlobMat.dispose();
+      vis.aisPulseMat.dispose();
+      vis.labelEl.remove();
+    }
+
+    function createTargetVisual(t: TwinTargetTrack, idx: number): TargetVisual {
+      const proto = getTargetProto(t.kind, t.length_m, t.beam_m);
+      const mesh = proto.group.clone(true);
+      const ownMats: THREE.Material[] = [];
+      const beacons: TargetVisual['beacons'] = [];
+      const ghostMatMap = t.is_ghost ? new Map<THREE.Material, THREE.Material>() : null;
+      mesh.traverse((o) => {
+        const m = o as THREE.Mesh;
+        if (!m.isMesh) return;
+        const role = m.userData?.beaconRole;
+        const srcMat = m.material as THREE.Material;
+        if (role === 'net_beacon' || role === 'beacon_halo') {
+          const cloned = srcMat.clone() as THREE.MeshBasicMaterial;
+          m.material = cloned;
+          ownMats.push(cloned);
+          beacons.push({ mat: cloned, baseColor: cloned.color.clone(), isHalo: role === 'beacon_halo' });
+        } else if (ghostMatMap) {
+          let gm = ghostMatMap.get(srcMat);
+          if (!gm) {
+            const c = srcMat.clone() as THREE.MeshStandardMaterial;
+            c.transparent = true;
+            c.opacity = 0.45;
+            ghostMatMap.set(srcMat, c);
+            ownMats.push(c);
+            gm = c;
+          }
+          m.material = gm;
+        }
+      });
+      scene.add(mesh);
+
+      // Dynamic waterline radar reflection / multipath clutter disc
+      const radarBlobMat = new THREE.MeshBasicMaterial({
+        color: t.kind === 'fish_cage' ? 0xf43f5e : t.kind === 'wooden_fishing' ? 0xfbbf24 : 0x38bdf8,
+        transparent: true,
+        opacity: 0.25,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      });
+      const radarBlob = new THREE.Mesh(TARGET_BLOB_GEO, radarBlobMat);
+      radarBlob.position.y = 0.28;
+      scene.add(radarBlob);
+
+      // Dynamic AIS broadcast pulse ring (cyan for Type 1, emerald for Type 18, amber for Type 21 AtoN)
+      const aisPulseMat = new THREE.MeshBasicMaterial({
+        color: t.ais_msg_type === 21 ? 0xf59e0b : 0x22d3ee,
+        transparent: true,
+        opacity: 0.45,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      });
+      const aisPulse = new THREE.Mesh(TARGET_PULSE_GEO, aisPulseMat);
+      aisPulse.position.y = 0.34;
+      scene.add(aisPulse);
+
+      const labelEl = document.createElement('div');
+      labelEl.className =
+        'absolute pointer-events-none px-1.5 py-0.5 text-[10px] font-mono tabular-nums whitespace-nowrap border';
+      labelEl.style.transform = 'translate(-50%, -120%)';
+      labelsHost!.appendChild(labelEl);
+      return {
+        mesh,
+        beacons,
+        ownMats,
+        radarBlob,
+        radarBlobMat,
+        aisPulse,
+        aisPulseMat,
+        kind: t.kind,
+        lengthM: t.length_m,
+        beamM: t.beam_m,
+        isGhost: !!t.is_ghost,
+        labelEl,
+        phase: idx * 0.73,
+        smoothX: 0,
+        smoothZ: 0,
+        smoothHdg: t.heading_rad || 0,
+        placed: false,
+        labelStyleKey: '',
+        labelText: '',
+        labelVisible: false,
+        lastX: -1,
+        lastY: -1,
+      };
+    }
+
+    // Adaptive render resolution: cap pixel budget and shrink DPR scale when frame time slips.
+    function computeBaseRatio(): number {
+      if (isSoftwareGl) return 1;
+      const mode = perfRef.current;
+      const cap = mode === 'high' ? 2 : 1;
+      const ratio = Math.min(window.devicePixelRatio || 1, cap);
+      const w = Math.max(1, container!.clientWidth);
+      const h = Math.max(1, container!.clientHeight);
+      const budget = mode === 'high' ? 4.2e6 : 1.8e6;
+      const px = w * h * ratio * ratio;
+      if (px > budget) return Math.max(0.75, Math.sqrt(budget / (w * h)));
+      return ratio;
+    }
+    function applyRenderScale(): void {
+      if (isSoftwareGl) {
+        currentPixelRatio = 1;
+        renderer.setPixelRatio(1);
+        return;
+      }
+      const ratio = Math.max(0.5, computeBaseRatio() * dprScale);
+      currentPixelRatio = ratio;
+      renderer.setPixelRatio(ratio);
+    }
+
     // Init interpolated pose from first snapshot
     const s0 = snapRef.current;
     nedToThreePos(
@@ -492,6 +813,7 @@ export const Twin3DSpeedView: React.FC<Twin3DViewProps> = ({
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
       renderer.setSize(w, h);
+      applyRenderScale();
     });
     resizeObs.observe(container);
 
@@ -530,7 +852,7 @@ export const Twin3DSpeedView: React.FC<Twin3DViewProps> = ({
       }
       sunLight.color.set(p.sunColor);
       sunLight.intensity = p.sunIntensity;
-      sunLight.position.set(...p.sunDir).multiplyScalar(120);
+      sunOffset.set(p.sunDir[0], p.sunDir[1], p.sunDir[2]).multiplyScalar(120);
       hemiLight.color.set(p.hemiSky);
       hemiLight.groundColor.set(p.hemiGround);
       hemiLight.intensity = p.hemiIntensity;
@@ -538,97 +860,59 @@ export const Twin3DSpeedView: React.FC<Twin3DViewProps> = ({
       appliedPreset = preset;
     }
 
-    function syncTraffic(targets: TwinTargetTrack[], elapsedS: number, waveHs: number) {
+    function syncTraffic(targets: TwinTargetTrack[], elapsedS: number, waveHs: number, dt: number, ageSim: number) {
       const seen = new Set<string>();
       const showFx = togglesRef.current.radarAisFx;
+      const smoothA = 1 - Math.exp(-dt * 16);
+      const radarValid = snapRef.current.obs.radar_valid;
       let idx = 0;
       for (const t of targets) {
         idx += 1;
         seen.add(t.id);
         let vis = targetVisuals.get(t.id);
-        if (!vis || vis.kind !== t.kind || Math.abs(vis.lengthM - t.length_m) > 2) {
-          if (vis) {
-            scene.remove(vis.mesh);
-            disposeGroupResources(vis.mesh);
-            scene.remove(vis.radarBlob);
-            scene.remove(vis.aisPulse);
-            vis.radarBlob.geometry.dispose();
-            vis.radarBlobMat.dispose();
-            vis.aisPulse.geometry.dispose();
-            vis.aisPulseMat.dispose();
-            vis.labelEl.remove();
-          }
-          const mesh = buildTargetVesselMesh(t.kind, t.length_m, t.beam_m);
-          const beacons: TargetVisual['beacons'] = [];
-          mesh.traverse((o) => {
-            const role = o.userData?.beaconRole;
-            if ((role === 'net_beacon' || role === 'beacon_halo') && (o as THREE.Mesh).isMesh) {
-              const mat = (o as THREE.Mesh).material as THREE.MeshBasicMaterial;
-              beacons.push({ mat, baseColor: mat.color.clone(), isHalo: role === 'beacon_halo' });
-            }
-          });
-          scene.add(mesh);
-
-          // Dynamic waterline radar reflection / multipath clutter disc
-          const blobGeo = new THREE.RingGeometry(0.45, 1.0, 28);
-          blobGeo.rotateX(-Math.PI / 2);
-          const radarBlobMat = new THREE.MeshBasicMaterial({
-            color: t.kind === 'fish_cage' ? 0xf43f5e : t.kind === 'wooden_fishing' ? 0xfbbf24 : 0x38bdf8,
-            transparent: true,
-            opacity: 0.25,
-            side: THREE.DoubleSide,
-            depthWrite: false,
-          });
-          const radarBlob = new THREE.Mesh(blobGeo, radarBlobMat);
-          radarBlob.position.y = 0.28;
-          scene.add(radarBlob);
-
-          // Dynamic AIS broadcast pulse ring (cyan for Type 1, emerald for Type 18, amber for Type 21 AtoN)
-          const pulseGeo = new THREE.RingGeometry(0.84, 1.0, 32);
-          pulseGeo.rotateX(-Math.PI / 2);
-          const aisPulseMat = new THREE.MeshBasicMaterial({
-            color: t.ais_msg_type === 21 ? 0xf59e0b : 0x22d3ee,
-            transparent: true,
-            opacity: 0.45,
-            side: THREE.DoubleSide,
-            depthWrite: false,
-          });
-          const aisPulse = new THREE.Mesh(pulseGeo, aisPulseMat);
-          aisPulse.position.y = 0.34;
-          scene.add(aisPulse);
-
-          const labelEl = document.createElement('div');
-          labelEl.className =
-            'absolute pointer-events-none px-1.5 py-0.5 text-[10px] font-mono tabular-nums whitespace-nowrap border';
-          labelEl.style.transform = 'translate(-50%, -120%)';
-          labelsHost!.appendChild(labelEl);
-          vis = {
-            mesh,
-            beacons,
-            radarBlob,
-            radarBlobMat,
-            aisPulse,
-            aisPulseMat,
-            kind: t.kind,
-            lengthM: t.length_m,
-            labelEl,
-            phase: idx * 0.73,
-          };
+        if (
+          !vis ||
+          vis.kind !== t.kind ||
+          Math.abs(vis.lengthM - t.length_m) > 2 ||
+          Math.abs(vis.beamM - t.beam_m) > 2 ||
+          vis.isGhost !== !!t.is_ghost
+        ) {
+          if (vis) disposeTargetVisual(vis);
+          vis = createTargetVisual(t, idx);
           targetVisuals.set(t.id, vis);
         }
-        nedToThreePos({ north_m: t.north_m, east_m: t.east_m }, _tgtPos);
-        const bobScale = t.kind === 'fish_cage' ? 0.22 : t.kind === 'buoy_array' || t.kind === 'net_marker' ? 0.55 : 0.4;
-        const bob = sampleOceanHeight(_tgtPos.x, _tgtPos.z, elapsedS, waveHs) * bobScale;
-        vis.mesh.position.set(_tgtPos.x, bob, _tgtPos.z);
-        nedPoseToThreeQuat({ heading_rad: t.heading_rad }, _tgtQuat);
-        vis.mesh.quaternion.copy(_tgtQuat);
-        vis.mesh.traverse((o) => {
-          if ((o as THREE.Mesh).isMesh && t.is_ghost) {
-            const m = (o as THREE.Mesh).material as THREE.MeshStandardMaterial;
-            m.transparent = true;
-            m.opacity = 0.45;
+        if (!vis) continue;
+        // Extrapolate target motion between 5Hz snapshots (NED: north=cos(hdg)*v, east=sin(hdg)*v)
+        const spd = t.speed_ms || 0;
+        const hdg = t.heading_rad || 0;
+        const north = t.north_m + Math.cos(hdg) * spd * ageSim;
+        const east = t.east_m + Math.sin(hdg) * spd * ageSim;
+        _tgtPos.set(east, 0, -north);
+        if (!vis.placed) {
+          vis.smoothX = _tgtPos.x;
+          vis.smoothZ = _tgtPos.z;
+          vis.smoothHdg = hdg;
+          vis.placed = true;
+        } else {
+          const dx = _tgtPos.x - vis.smoothX;
+          const dz = _tgtPos.z - vis.smoothZ;
+          if (dx * dx + dz * dz > 120 * 120) {
+            vis.smoothX = _tgtPos.x;
+            vis.smoothZ = _tgtPos.z;
+            vis.smoothHdg = hdg;
+          } else {
+            vis.smoothX += dx * smoothA;
+            vis.smoothZ += dz * smoothA;
+            let dh = hdg - vis.smoothHdg;
+            dh = Math.atan2(Math.sin(dh), Math.cos(dh));
+            vis.smoothHdg += dh * smoothA;
           }
-        });
+        }
+        const bobScale = t.kind === 'fish_cage' ? 0.22 : t.kind === 'buoy_array' || t.kind === 'net_marker' ? 0.55 : 0.4;
+        const bob = sampleOceanHeight(vis.smoothX, vis.smoothZ, elapsedS, waveHs) * bobScale;
+        vis.mesh.position.set(vis.smoothX, bob, vis.smoothZ);
+        nedPoseToThreeQuat({ heading_rad: vis.smoothHdg }, _tgtQuat);
+        vis.mesh.quaternion.copy(_tgtQuat);
 
         // Animate flashing beacon lamps (IALA Special Mark yellow Fl(2) on net_marker / buoy_array)
         if (vis.beacons.length > 0) {
@@ -645,14 +929,13 @@ export const Twin3DSpeedView: React.FC<Twin3DViewProps> = ({
 
         // Compute radar echo signature via twin3d/targetEncoding.ts
         const echo = computeTwinRadarEcho(t, waveHs);
-        const radarValid = snapRef.current.obs.radar_valid;
         vis.radarBlob.visible = showFx && radarValid;
         if (vis.radarBlob.visible) {
           const flicker = echo.intermittent
             ? 0.42 + 0.58 * Math.max(0, Math.sin(elapsedS * 4.5 + vis.phase))
             : 0.78 + 0.22 * Math.sin(elapsedS * 2.1 + vis.phase);
           const pulseScale = echo.clutter_spread_m * (0.9 + 0.16 * Math.sin(elapsedS * 1.9 + vis.phase));
-          vis.radarBlob.position.set(_tgtPos.x, 0.28, _tgtPos.z);
+          vis.radarBlob.position.set(vis.smoothX, 0.28, vis.smoothZ);
           vis.radarBlob.scale.set(pulseScale, 1, pulseScale);
           vis.radarBlobMat.color.setHex(
             t.kind === 'fish_cage' ? echo.echo_color_hex : t.source === 'radar' ? 0xfbbf24 : echo.echo_color_hex
@@ -669,7 +952,7 @@ export const Twin3DSpeedView: React.FC<Twin3DViewProps> = ({
         if (vis.aisPulse.visible) {
           const u = ((elapsedS + vis.phase) % aisMeta.pulse_period_s) / aisMeta.pulse_period_s;
           const r = 4 + u * aisMeta.pulse_max_radius_m;
-          vis.aisPulse.position.set(_tgtPos.x, 0.36, _tgtPos.z);
+          vis.aisPulse.position.set(vis.smoothX, 0.36, vis.smoothZ);
           vis.aisPulse.scale.set(r, 1, r);
           vis.aisPulseMat.color.setHex(aisMeta.pulse_color_hex);
           vis.aisPulseMat.opacity = (1 - u) * 0.55;
@@ -678,15 +961,7 @@ export const Twin3DSpeedView: React.FC<Twin3DViewProps> = ({
 
       for (const [id, vis] of targetVisuals.entries()) {
         if (!seen.has(id)) {
-          scene.remove(vis.mesh);
-          disposeGroupResources(vis.mesh);
-          scene.remove(vis.radarBlob);
-          scene.remove(vis.aisPulse);
-          vis.radarBlob.geometry.dispose();
-          vis.radarBlobMat.dispose();
-          vis.aisPulse.geometry.dispose();
-          vis.aisPulseMat.dispose();
-          vis.labelEl.remove();
+          disposeTargetVisual(vis);
           targetVisuals.delete(id);
         }
       }
@@ -696,11 +971,17 @@ export const Twin3DSpeedView: React.FC<Twin3DViewProps> = ({
       const w = container!.clientWidth;
       const h = container!.clientHeight;
       const placed: Array<{
-        el: HTMLDivElement;
+        vis: TargetVisual;
         sx: number;
         sy: number;
         halfW: number;
       }> = [];
+      const hideLabel = (vis: TargetVisual) => {
+        if (vis.labelVisible) {
+          vis.labelVisible = false;
+          vis.labelEl.style.display = 'none';
+        }
+      };
 
       for (const t of targets) {
         const vis = targetVisuals.get(t.id);
@@ -716,41 +997,45 @@ export const Twin3DSpeedView: React.FC<Twin3DViewProps> = ({
                 : 6.5;
         _projVec.project(camera);
         if (_projVec.z > 1 || _projVec.z < -1 || Math.abs(_projVec.x) > 1.02 || Math.abs(_projVec.y) > 1.02) {
-          vis.labelEl.style.display = 'none';
+          hideLabel(vis);
           continue;
         }
         const sx = (_projVec.x * 0.5 + 0.5) * w;
         const sy = (-_projVec.y * 0.5 + 0.5) * h;
         // Avoid overlapping top telemetry HUD and bottom control dock
         if (sy < 72 || sy > h - 78 || sx < 40 || sx > w - 40) {
-          vis.labelEl.style.display = 'none';
+          hideLabel(vis);
           continue;
         }
         const isStaticHazard = t.kind === 'net_marker' || t.kind === 'fish_cage' || t.kind === 'buoy_array';
         const isFishing = t.kind === 'fishing' || t.kind === 'wooden_fishing';
-        const borderColor = t.is_ghost
-          ? 'rgba(192,132,252,0.85)'
-          : t.kind === 'fish_cage'
-            ? 'rgba(244,63,94,0.85)'
-            : t.kind === 'net_marker' || t.kind === 'buoy_array'
-              ? 'rgba(249,115,22,0.82)'
-              : t.risk_level === 'danger'
-                ? 'rgba(244,63,94,0.85)'
-                : t.risk_level === 'caution'
-                  ? 'rgba(245,158,11,0.8)'
-                  : isFishing
-                    ? 'rgba(16,185,129,0.78)'
-                    : 'rgba(56,189,248,0.5)';
-        vis.labelEl.style.borderColor = (t as any).real_ais ? 'rgba(52,211,153,0.95)' : borderColor;
-        vis.labelEl.style.backgroundColor = 'rgba(8,12,20,0.86)';
-        vis.labelEl.style.color =
-          t.kind === 'fish_cage'
-            ? '#fda4af'
-            : t.kind === 'net_marker' || t.kind === 'buoy_array'
-              ? '#fdba74'
-              : t.kind === 'wooden_fishing'
-                ? '#fde68a'
-                : '#e2e8f0';
+        const styleKey = `${t.is_ghost ? 1 : 0}:${t.kind}:${t.risk_level}:${isFishing ? 1 : 0}:${(t as any).real_ais ? 1 : 0}`;
+        if (vis.labelStyleKey !== styleKey) {
+          vis.labelStyleKey = styleKey;
+          const borderColor = t.is_ghost
+            ? 'rgba(192,132,252,0.85)'
+            : t.kind === 'fish_cage'
+              ? 'rgba(244,63,94,0.85)'
+              : t.kind === 'net_marker' || t.kind === 'buoy_array'
+                ? 'rgba(249,115,22,0.82)'
+                : t.risk_level === 'danger'
+                  ? 'rgba(244,63,94,0.85)'
+                  : t.risk_level === 'caution'
+                    ? 'rgba(245,158,11,0.8)'
+                    : isFishing
+                      ? 'rgba(16,185,129,0.78)'
+                      : 'rgba(56,189,248,0.5)';
+          vis.labelEl.style.borderColor = (t as any).real_ais ? 'rgba(52,211,153,0.95)' : borderColor;
+          vis.labelEl.style.backgroundColor = 'rgba(8,12,20,0.86)';
+          vis.labelEl.style.color =
+            t.kind === 'fish_cage'
+              ? '#fda4af'
+              : t.kind === 'net_marker' || t.kind === 'buoy_array'
+                ? '#fdba74'
+                : t.kind === 'wooden_fishing'
+                  ? '#fde68a'
+                  : '#e2e8f0';
+        }
         const kindTag = t.is_ghost
           ? '[幽灵] '
           : t.kind === 'fish_cage'
@@ -772,11 +1057,18 @@ export const Twin3DSpeedView: React.FC<Twin3DViewProps> = ({
           ? `${kindTag}${t.name} [${txTag}·RCS${echoPct}%] · ${t.range_m.toFixed(0)}m`
           : `${kindTag}${t.name} [${txTag}] · ${(t.speed_ms * MS2KN).toFixed(1)}kn · ${t.range_m.toFixed(0)}m · CPA ${t.cpa_m > 900 ? '—' : `${t.cpa_m.toFixed(0)}m`}`;
         const realTag = (t as any).real_ais ? `[实AIS${(t as any).is_dr ? '·DR' : ''}${(t as any).ais_age_s != null ? ' ' + (t as any).ais_age_s + 's' : ''}] ` : '';
-        vis.labelEl.textContent = realTag + text;
-        vis.labelEl.style.display = 'block';
+        const fullText = realTag + text;
+        if (vis.labelText !== fullText) {
+          vis.labelText = fullText;
+          vis.labelEl.textContent = fullText;
+        }
+        if (!vis.labelVisible) {
+          vis.labelVisible = true;
+          vis.labelEl.style.display = 'block';
+        }
         let widthEst = 14;
         for (let i = 0; i < text.length; i++) widthEst += text.charCodeAt(i) > 127 ? 10 : 6;
-        placed.push({ el: vis.labelEl, sx, sy, halfW: widthEst * 0.5 });
+        placed.push({ vis, sx, sy, halfW: widthEst * 0.5 });
       }
 
       // Vertical de-overlap pass (bottom-up so closer foreground stays anchored and far horizon lifts cleanly)
@@ -793,8 +1085,15 @@ export const Twin3DSpeedView: React.FC<Twin3DViewProps> = ({
         }
         cur.sy = Math.max(72, Math.min(h - 78, cur.sy));
         cur.sx = Math.max(cur.halfW + 12, Math.min(w - cur.halfW - 12, cur.sx));
-        cur.el.style.left = `${cur.sx}px`;
-        cur.el.style.top = `${cur.sy}px`;
+        const rx = Math.round(cur.sx * 2) / 2;
+        const ry = Math.round(cur.sy * 2) / 2;
+        const v = cur.vis;
+        if (v.lastX !== rx || v.lastY !== ry) {
+          v.lastX = rx;
+          v.lastY = ry;
+          v.labelEl.style.left = `${rx}px`;
+          v.labelEl.style.top = `${ry}px`;
+        }
       }
     }
 
@@ -856,7 +1155,8 @@ export const Twin3DSpeedView: React.FC<Twin3DViewProps> = ({
     function tick() {
       if (disposed) return;
       const now = performance.now();
-      const dt = Math.min(0.1, Math.max(0.001, (now - lastNow) / 1000));
+      const rawMs = now - lastNow;
+      const dt = Math.min(0.1, Math.max(0.001, rawMs / 1000));
       lastNow = now;
       const elapsedS = (now - clockStart) / 1000;
 
@@ -867,52 +1167,85 @@ export const Twin3DSpeedView: React.FC<Twin3DViewProps> = ({
       }
       if (appliedPerf !== perfRef.current) {
         appliedPerf = perfRef.current;
-        renderer.setPixelRatio(
-          isSoftwareGl ? 1 : appliedPerf === 'high' ? Math.min(window.devicePixelRatio, 2) : 1
-        );
+        dprScale = 1;
+        applyRenderScale();
+        emaFrameMs = 16.7;
+        lastGovMs = now + 800;
       }
 
-      // Rebuild waypoints/no-go zones only when changed
-      const wpKey = snap.waypoints.map((w) => `${w.north_m.toFixed(1)},${w.east_m.toFixed(1)}`).join('|');
-      if (wpKey !== lastWpKey) {
-        lastWpKey = wpKey;
-        rebuildWaypointsGroup(wpGroup, snap.waypoints);
+      // Rebuild waypoints/no-go zones only when the snapshot array reference changes (slim frames reuse refs)
+      if (snap.waypoints !== lastWpRef) {
+        lastWpRef = snap.waypoints;
+        const wpKey = snap.waypoints.map((w) => `${w.north_m.toFixed(1)},${w.east_m.toFixed(1)}`).join('|');
+        if (wpKey !== lastWpKey) {
+          lastWpKey = wpKey;
+          rebuildWaypointsGroup(wpGroup, snap.waypoints);
+        }
       }
-      const ngzKey = snap.no_go_zones
-        .map((z) => `${z.id}:${z.vertices.map((v) => `${v.north_m.toFixed(0)},${v.east_m.toFixed(0)}`).join(';')}`)
-        .join('|');
-      if (ngzKey !== lastNgzKey) {
-        lastNgzKey = ngzKey;
-        rebuildNoGoZonesGroup(ngzGroup, (snap.no_go_zones as any[]).filter((z) => !z.is_chart_obstacle));
-        rebuildChartTerrainGroup(chartTerrainGroup, snap.no_go_zones as any[]);
-        rebuildSeamarkGroup(seamarkGroup, (snap as any).chart_info?.seamarks ?? []);
+      if (snap.no_go_zones !== lastNgzRef) {
+        lastNgzRef = snap.no_go_zones;
+        const ngzKey = snap.no_go_zones
+          .map((z) => `${z.id}:${z.vertices.map((v) => `${v.north_m.toFixed(0)},${v.east_m.toFixed(0)}`).join(';')}`)
+          .join('|');
+        if (ngzKey !== lastNgzKey) {
+          lastNgzKey = ngzKey;
+          rebuildNoGoZonesGroup(ngzGroup, (snap.no_go_zones as any[]).filter((z) => !z.is_chart_obstacle));
+          rebuildChartTerrainGroup(chartTerrainGroup, snap.no_go_zones as any[]);
+          scheduleCompile();
+        }
+      }
+      const seamarks = (snap as any).chart_info?.seamarks ?? null;
+      if (seamarks !== lastSeamarksRef) {
+        lastSeamarksRef = seamarks;
+        const smList: any[] = seamarks || [];
+        const smKey = smList
+          .map((s) => `${s.id ?? ''}:${Number(s.north_m).toFixed(1)}:${Number(s.east_m).toFixed(1)}`)
+          .join('|');
+        if (smKey !== lastSeamarksKey) {
+          lastSeamarksKey = smKey;
+          rebuildSeamarkGroup(seamarkGroup, smList);
+          scheduleCompile();
+        }
       }
       seaChart.update(
         (snap as any).chart_info?.center ?? null,
         chartOverlayRef.current && !!(snap as any).chart_info,
       );
 
-      // Lerp / Slerp ownship pose smoothly at 60fps from 10-25Hz snapshot
-      nedToThreePos(
-        { north_m: snap.ownship.north_m, east_m: snap.ownship.east_m, down_m: snap.ownship.down_m },
-        _targetOwnPos
-      );
+      // Extrapolate ownship between 5Hz snapshots, then critically-damped smooth follow (no step jumps)
+      const own = snap.ownship;
+      const snapAgeReal = (now - snapArrivalRef.current) / 1000;
+      const ageSim = snapAgeReal > 0.6 ? 0 : Math.max(0, Math.min(0.5, snapAgeReal * simRateRef.current));
+      const ownNorth = own.north_m + Math.cos(own.cog_rad) * own.sog_ms * ageSim;
+      const ownEast = own.east_m + Math.sin(own.cog_rad) * own.sog_ms * ageSim;
+      _targetOwnPos.set(ownEast, -own.down_m, -ownNorth);
       const bob = sampleOceanHeight(_targetOwnPos.x, _targetOwnPos.z, elapsedS, snap.env.wave_hs_m) * 0.45;
       _targetOwnPos.y += bob;
-      _interpOwnPos.lerp(_targetOwnPos, Math.min(1, dt * 10));
+      const ownDx = _targetOwnPos.x - _interpOwnPos.x;
+      const ownDz = _targetOwnPos.z - _interpOwnPos.z;
+      const posAlpha = 1 - Math.exp(-dt * 16);
+      if (ownDx * ownDx + ownDz * ownDz > 150 * 150) {
+        _interpOwnPos.copy(_targetOwnPos);
+      } else {
+        _interpOwnPos.lerp(_targetOwnPos, posAlpha);
+      }
 
       nedPoseToThreeQuat(
         {
-          heading_rad: snap.ownship.heading_rad,
-          pitch_rad: snap.ownship.pitch_rad,
-          roll_rad: snap.ownship.roll_rad,
+          heading_rad: own.heading_rad + own.yaw_rate_rads * ageSim,
+          pitch_rad: own.pitch_rad,
+          roll_rad: own.roll_rad,
         },
         _targetOwnQuat
       );
-      _interpOwnQuat.slerp(_targetOwnQuat, Math.min(1, dt * 10));
+      _interpOwnQuat.slerp(_targetOwnQuat, 1 - Math.exp(-dt * 16));
 
       usv.root.position.copy(_interpOwnPos);
       usv.root.quaternion.copy(_interpOwnQuat);
+
+      // Keep shadow frustum centered on ownship (previously fixed at origin ±90m)
+      sunLight.position.copy(_interpOwnPos).add(sunOffset);
+      sunLight.target.position.copy(_interpOwnPos);
 
       const presetP = ENV_PRESETS[envPresetRef.current];
       usv.updateActuators(
@@ -935,20 +1268,65 @@ export const Twin3DSpeedView: React.FC<Twin3DViewProps> = ({
         _interpOwnPos
       );
 
-      // Sync traffic vessels
-      syncTraffic(snap.targets, elapsedS, snap.env.wave_hs_m);
+      // Sync traffic vessels (extrapolated + smoothed between snapshots)
+      syncTraffic(snap.targets, elapsedS, snap.env.wave_hs_m, dt, ageSim);
 
-      // Update autopilot X-Ray debug overlays
-      debugLayers.update(snap, _interpOwnPos, dt, togglesRef.current);
+      // Update autopilot X-Ray debug overlays at 30Hz (accumulated dt keeps animation speed identical)
+      debugAccum += dt;
+      if (debugAccum >= 1 / 30) {
+        debugLayers.update(snap, _interpOwnPos, debugAccum, togglesRef.current);
+        debugAccum = 0;
+      }
 
-      // Update SpeedSense sea-foam reference & stern wake particles
-      updateSpeedSenseParticles(dt, snap, elapsedS);
+      // Update SpeedSense sea-foam reference & stern wake particles at 30Hz
+      particleAccum += dt;
+      if (particleAccum >= 1 / 30) {
+        updateSpeedSenseParticles(particleAccum, snap, elapsedS);
+        particleAccum = 0;
+      }
 
       // Update camera
       updateCamera(dt, camModeRef.current, snap.ownship.heading_rad);
 
       // Render
       renderer.render(scene, camera);
+
+      // Adaptive resolution governor + lightweight perf readout (imperative DOM, zero React re-render)
+      statFrames += 1;
+      if (!isSoftwareGl && rawMs > 0 && rawMs < 250) {
+        emaFrameMs = emaFrameMs * 0.94 + rawMs * 0.06;
+      }
+      statCalls = renderer.info.render.calls;
+      statTris = renderer.info.render.triangles;
+      if (!isSoftwareGl && now - lastGovMs > 1500) {
+        lastGovMs = now;
+        let changed = false;
+        if (emaFrameMs > 20.5 && dprScale > 0.6) {
+          dprScale = Math.max(0.6, dprScale * 0.86);
+          changed = true;
+        } else if (emaFrameMs < 13.8 && dprScale < 1) {
+          dprScale = Math.min(1, dprScale * 1.07);
+          if (1 - dprScale < 0.02) dprScale = 1;
+          changed = true;
+        }
+        if (changed) applyRenderScale();
+      }
+      if (now - statLastMs > 500) {
+        const spanS = Math.max(0.001, (now - statLastMs) / 1000);
+        const fps = statFrames / spanS;
+        const avgMs = (spanS * 1000) / Math.max(1, statFrames);
+        statFrames = 0;
+        statLastMs = now;
+        if (perfStatsEl) {
+          perfStatsEl.textContent = `${fps.toFixed(0)} FPS · ${avgMs.toFixed(1)}ms · DC ${statCalls} · ${(statTris / 1000).toFixed(0)}k tri · DPR ${currentPixelRatio.toFixed(2)}${dprScale < 0.995 ? ` (${Math.round(dprScale * 100)}%)` : ''}`;
+          perfStatsEl.dataset.fps = fps.toFixed(1);
+          perfStatsEl.dataset.frameMs = avgMs.toFixed(2);
+          perfStatsEl.dataset.calls = String(statCalls);
+          perfStatsEl.dataset.triangles = String(statTris);
+          perfStatsEl.dataset.dpr = currentPixelRatio.toFixed(3);
+          perfStatsEl.dataset.dprScale = dprScale.toFixed(3);
+        }
+      }
 
       // Update lightweight DOM floating labels at ~15 Hz
       if (now - lastLabelUpdateMs > 66) {
@@ -960,6 +1338,7 @@ export const Twin3DSpeedView: React.FC<Twin3DViewProps> = ({
       else frameId = requestAnimationFrame(tick);
     }
 
+    applyRenderScale();
     if (!isSoftwareGl) {
       renderer.compile(scene, camera);
     }
@@ -985,17 +1364,17 @@ export const Twin3DSpeedView: React.FC<Twin3DViewProps> = ({
         container.removeChild(renderer.domElement);
       }
       targetVisuals.forEach((v) => {
-        disposeGroupResources(v.mesh);
-        v.radarBlob.geometry.dispose();
-        v.radarBlobMat.dispose();
-        v.aisPulse.geometry.dispose();
-        v.aisPulseMat.dispose();
-        v.labelEl.remove();
+        disposeTargetVisual(v);
       });
       targetVisuals.clear();
+      for (const proto of targetProtos.values()) {
+        for (const g of proto.geometries) g.dispose();
+        for (const m of proto.materials) m.dispose();
+      }
+      targetProtos.clear();
       seaChart.dispose();
       disposeGroupResources(chartTerrainGroup);
-      disposeGroupResources(seamarkGroup);
+      disposeSeamarkGroup(seamarkGroup);
     };
   }, []);
 
@@ -1102,6 +1481,14 @@ export const Twin3DSpeedView: React.FC<Twin3DViewProps> = ({
           >
             证据包
           </button>
+          <span
+            ref={perfStatsRef}
+            data-testid="twin3d-perf-stats"
+            title="3D 渲染性能：FPS · 平均帧耗时 · DrawCalls · 三角形 · 实际像素比"
+            className="font-mono text-[10px] text-cyan-300/90 tabular-nums whitespace-nowrap border-l border-[#1E293B] pl-2"
+          >
+            3D — FPS
+          </span>
           {isMockMode && (
             <span className="text-[11px] font-mono text-amber-300 border border-amber-500/40 px-1.5">
               MOCK
