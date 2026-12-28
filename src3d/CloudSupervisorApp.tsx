@@ -190,13 +190,16 @@ export function CloudSupervisorApp() {
 
   useEffect(() => {
     let closed = false;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let retryMs = 1500;
+    let openedAtMs = 0;
     const connect = () => {
       if (closed) return;
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
       const customWs = new URLSearchParams(location.search).get('ws');
       const ws = new WebSocket(customWs || `${proto}//${location.host}/ws3d`);
       wsRef.current = ws;
-      ws.onopen = () => setConn('open');
+      ws.onopen = () => { openedAtMs = Date.now(); retryMs = 1500; setConn('open'); };
       ws.onmessage = (ev) => {
         try {
           const msg = JSON.parse(ev.data);
@@ -224,12 +227,16 @@ export function CloudSupervisorApp() {
       };
       ws.onclose = () => {
         setConn('closed');
-        setTimeout(connect, 1500);
+        if (Date.now() - openedAtMs > 15000) retryMs = 1500;
+        if (reconnectTimer !== null) clearTimeout(reconnectTimer);
+        reconnectTimer = setTimeout(connect, retryMs);
+        retryMs = Math.min(8000, Math.round(retryMs * 1.6));
       };
     };
     connect();
     return () => {
       closed = true;
+      if (reconnectTimer !== null) clearTimeout(reconnectTimer);
       wsRef.current?.close();
     };
   }, []);

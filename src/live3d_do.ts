@@ -326,7 +326,7 @@ export class Live3D {
     };
     this.sim.obs = sensors.observe(this.sim.state, this.sim.targets, sc.env, sc.origin, this.activeCombinedFaults(), DEFAULT_DT_S);
     await this.persistControl();
-    this.broadcastFrame();
+    this.broadcastNow();
   }
 
   private activeCombinedFaults(): any[] {
@@ -531,19 +531,42 @@ export class Live3D {
   private frameSeq = 0;
   private lastGeoKey = '';
   private fullGeoTicksLeft = 5;
-  private broadcastFrame(): void {
+  private lastBroadcastMs = 0;
+  private lastCatalogSpecId = '';
+  private lastCatalogSentMs = 0;
+
+  /** Force immediate broadcast (scenario switch / explicit user action / initial join). */
+  private broadcastNow(): void {
+    this.lastBroadcastMs = 0;
+    this.broadcastFrame(true);
+  }
+
+  private broadcastFrame(force = false): void {
     if (this.clients.size === 0 || !this.sim || !this.sim.obs) return;
+    const nowMs = Date.now();
+    // Cap periodic broadcast at ~5 Hz to bound CPU/JSON cost and outbound bandwidth per viewer.
+    if (!force && nowMs - this.lastBroadcastMs < 190) return;
+    this.lastBroadcastMs = nowMs;
+
     const activeFaults = getActiveFaults(this.activeCombinedFaults(), this.sim.state.sim_time_s).map((f: any) => f.type);
     const frame = this.buildSnapshot(activeFaults) as any;
     this.frameSeq++;
     const gk = `${this.spec?.id}:${this.spec?.no_go_zones?.length ?? 0}:${this.chartAreaId}:${this.mode}`;
-    if (gk !== this.lastGeoKey) { this.lastGeoKey = gk; this.fullGeoTicksLeft = 5; }
+    if (gk !== this.lastGeoKey) { this.lastGeoKey = gk; this.fullGeoTicksLeft = 2; }
+
+    // 424 KB scenario catalog (21 full briefSpecs incl. polygons) must NEVER ride every periodic frame.
+    // Send on forced/scenario change (or 60s refresh). New WS clients also get full catalog in their initial join frame.
+    const sendCatalog = force || this.lastCatalogSpecId !== String(this.spec?.id) || nowMs - this.lastCatalogSentMs > 60000;
+    if (sendCatalog) { this.lastCatalogSpecId = String(this.spec?.id); this.lastCatalogSentMs = nowMs; }
+    else delete frame.catalog;
+    if (!force && this.frameSeq % 10 !== 1) delete frame.live_results;
+
     if (this.fullGeoTicksLeft > 0 || this.frameSeq % 10 === 1) {
       this.fullGeoTicksLeft = Math.max(0, this.fullGeoTicksLeft - 1);
       this.broadcast({ type: 'frame', ...frame });
       return;
     }
-    // Static chart geometry (30-55KB) sent at 1Hz instead of 10Hz; clients retain previous copy.
+    // Static chart geometry (30-55KB) sent periodically; clients retain previous copy.
     const slimChartInfo = frame.snapshot?.chart_info ? { ...frame.snapshot.chart_info, seamarks: undefined } : frame.snapshot?.chart_info;
     const slimSnap = { ...frame.snapshot, no_go_zones: undefined, chart_info: slimChartInfo };
     this.broadcast({ type: 'frame', ...frame, snapshot: slimSnap });
@@ -885,7 +908,7 @@ export class Live3D {
         }
         void this.persistControl();
         if (percChanged && this.spec) { void this.loadScenario(this.spec, false); break; }
-        this.broadcastFrame();
+        this.broadcastNow();
         break;
       case 'set_ais_config': {
         if (msg.provider === 'pelyr' || msg.provider === 'off') this.aisProvider = msg.provider;
@@ -894,7 +917,7 @@ export class Live3D {
         if (Number.isFinite(Number(msg.bboxRadiusKm))) this.aisBboxRadiusKm = Math.max(3, Math.min(25, Number(msg.bboxRadiusKm)));
         void this.persistControl();
         this.ensureAisPolling(true);
-        this.broadcastFrame();
+        this.broadcastNow();
         break;
       }
       case 'apply_latest_champion':
@@ -958,8 +981,10 @@ export class Live3D {
       server.addEventListener('error', drop);
       this.startLoop();
       try {
+        // Per-client initial snapshot always carries full catalog + full geometry for instant UI hydration.
         const activeFaults = getActiveFaults(this.activeCombinedFaults(), this.sim.state.sim_time_s).map((f: any) => f.type);
         server.send(JSON.stringify({ type: 'frame', ...this.buildSnapshot(activeFaults) }));
+        this.fullGeoTicksLeft = Math.max(this.fullGeoTicksLeft, 2);
       } catch { /* ignore */ }
       return new Response(null, { status: 101, webSocket: client });
     }

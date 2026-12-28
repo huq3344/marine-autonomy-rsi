@@ -80,6 +80,24 @@ try {
   const st = poller.status('pelyr', 'pk_secret_abc', 10, 2, 1);
   assert.equal(st.state, 'live');
   assert(!JSON.stringify(st).includes('pk_secret_abc'), 'status JSON never leaks API key');
+
+  // 304 Not Modified with non-empty cache must still report state='live'
+  globalThis.fetch = async () => new Response(null, { status: 304 });
+  const p304 = new PelyrPoller();
+  p304.loadFromStorage({ vessels: parsed, etag: '"v1"', lastPollMs: Date.now() - 40000 });
+  // Force a poll past rate gap by pretending last poll was 40s ago and moving center >6km
+  await p304.pollIfDue({ provider: 'pelyr', apiKey: 'pk_secret_abc', centerLat: 29.99, centerLon: 122.2, radiusKm: 10, force: true });
+  const st304 = p304.status('pelyr', 'pk_secret_abc', 10, 2, 1);
+  assert.equal(st304.state, 'live', '304 with cached vessels stays live');
+
+  // Empty cache + saved etag must NOT emit If-None-Match and must fetch 200 body
+  let sentInm = 'unset';
+  globalThis.fetch = async (_u, init) => { sentInm = init.headers['If-None-Match']; return new Response(JSON.stringify(body), { status: 200, headers: { ETag: '"v2"' } }); };
+  const pEmpty = new PelyrPoller();
+  pEmpty.loadFromStorage({ vessels: [], etag: '"v1"', lastPollMs: Date.now() - 40000 });
+  await pEmpty.pollIfDue({ provider: 'pelyr', apiKey: 'pk_secret_abc', centerLat: 29.79, centerLon: 122.2, radiusKm: 10, force: true });
+  assert.equal(sentInm, undefined, 'empty vessel cache never sends If-None-Match');
+  assert.equal(pEmpty.status('pelyr', 'pk_secret_abc', 10, 2, 1).vessels_cached, 2);
 } finally {
   globalThis.fetch = realFetch;
 }

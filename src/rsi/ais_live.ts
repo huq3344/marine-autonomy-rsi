@@ -162,7 +162,8 @@ export class PelyrPoller {
   loadFromStorage(saved: any) {
     if (Array.isArray(saved?.vessels)) for (const v of saved.vessels) if (v && v.mmsi) this.vessels.set(v.mmsi, v);
     this.lastPollMs = saved?.lastPollMs ?? null;
-    this.etag = saved?.etag ?? '';
+    // Never reuse an ETag when the vessel cache is empty (would 304 forever with 0 vessels).
+    this.etag = this.vessels.size > 0 ? (saved?.etag ?? '') : '';
   }
 
   exportForStorage() {
@@ -172,7 +173,7 @@ export class PelyrPoller {
   status(provider: 'off' | 'pelyr', apiKey: string, bboxRadiusKm: number, inViewCount: number, drCount: number, nowMs = Date.now()): AisFeedStatus {
     const configured = apiKey.trim().length > 0;
     const enabled = provider !== 'off' && configured;
-    const connected = enabled && this.lastHttpStatus === 200 && !this.lastError;
+    const connected = enabled && (this.lastHttpStatus === 200 || (this.lastHttpStatus === 304 && this.vessels.size > 0)) && !this.lastError;
     let state: AisFeedStatus['state'] = 'connecting';
     let status_text = '等待首次拉取实时 AIS';
     if (provider === 'off') { state = 'disabled'; status_text = '实时 AIS 已关闭（使用仿真交通流）'; }
@@ -220,7 +221,7 @@ export class PelyrPoller {
     const bbox = makeBbox(centerLat, centerLon, radiusKm);
     try {
       const headers: Record<string, string> = { Authorization: `Bearer ${apiKey.trim()}`, Accept: 'application/json' };
-      if (this.etag && bbox.join(',') === `${this.lastBboxKey}`) headers['If-None-Match'] = this.etag;
+      if (this.etag && this.vessels.size > 0 && bbox.join(',') === `${this.lastBboxKey}`) headers['If-None-Match'] = this.etag;
       const resp = await fetch(`${PELYR_REST_URL}?bbox=${bbox.join(',')}&max=500`, {
         headers, signal: AbortSignal.timeout(20000),
       });
@@ -230,6 +231,7 @@ export class PelyrPoller {
       this.lastBboxKey = bbox.join(',');
       if (resp.status === 304) {
         this.lastError = '';
+        if (this.vessels.size === 0) this.etag = '';
         this.nextPollMs = Date.now() + PELYR_FREE_POLL_INTERVAL_MS;
         return true;
       }

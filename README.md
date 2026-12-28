@@ -269,3 +269,14 @@ node scripts/test_vision_service.mjs     # 1280 切片召回、夜间灯色分�
 node scripts/test_vlm_odd.mjs            # 本地 mock 云端 API 测 0.1~0.5 Hz 采样、保守回退、基因 clamp、脱敏与 /inject 边界（25 项）
 ```
 
+### 6. Live3D WebSocket 广播瘦身（修复周期性「连接断开，自动重连」）
+
+根因：Live3D 每帧（10 Hz）都重复附带 `catalog`（21 个完整场景 briefSpec 含多边形顶点，单字段约 **424.5 KB**），单客户端带宽约 **3.4–4.2 MB/s**，浏览器插桩实测连接存活约 **64 s** 后收到 220 MB 流量并以 `code:1006 (wasClean:false)` 异常断开，前端固定 1.5 s 重连，形成「在线 ↔ 断开自动重连」循环。
+
+修复（`src/live3d_do.ts`、`src3d/CloudSupervisorApp.tsx`、`src/rsi/ais_live.ts`）：
+- 周期广播节流至约 **5 Hz**；`catalog` 仅在新客户端加入的首帧（单发完整快照）、强制广播（切场景/用户主动控制）或每 60 s 周期刷新时携带，其余帧 `delete frame.catalog`；`live_results` 每 10 帧下发一次；静态几何（`no_go_zones`/`seamarks`）按 `fullGeoTicksLeft` 与每 10 帧补发，前端合并保留上一份静态字段。
+- 前端断线重连改为 1.5 s → 8 s 指数退避（稳定在线 >15 s 后重置退避），组件卸载时清理 `reconnectTimer`，避免旧 socket 回调重复拉起连接。
+- 顺带修复 `PelyrPoller` 304 边界：缓存船列表为空时不发送 `If-None-Match`（避免空缓存 + 有效 ETag 一直 304 拿到 0 艘船）；有缓存时 HTTP 304（Not Modified）也视为在线（`state:'live'`），不再每轮 304 闪回「等待首次拉取」。
+- 复验脚本：`node scripts/soak_ws_stability.mjs https://marine-autonomy-rsi.pages.dev 120`（插桩页面真实 `WebSocket`，断言上线后 0 次 `onclose`、断连徽章 0 秒、首帧含 `catalog`、无页面错误）。实测 120 s 单连接 0 断开，流量从 ~220 MB/64 s 降至约 40–57 MB/120 s（平均 ~0.4–0.5 MB/s，约 7–8 倍下降）。
+
+
