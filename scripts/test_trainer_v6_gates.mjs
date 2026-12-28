@@ -199,5 +199,68 @@ function mkUsvS(ev, safety, strict, colEp = 0, fenceEp = 0) {
   ok('oodSpecAt is deterministic within a generation and rotates fresh seeds across generations', s1.id === s1b.id && JSON.stringify(s1) === JSON.stringify(s1b) && s1.id !== sNext.id);
 }
 
+// 8. Regression: blind candidate index must use blindBi (legacy m.bi=NaN caused infinite blind pre loop)
+{
+  const { BLIND_CORE_N } = await import(pathToFile(path.join(root, 'dist_test', 'v6_unit', 'blind_bench.mjs')));
+  const { ctx: ctxP } = makeMockCtx();
+  const trP = new RsiTrainer(ctxP, {});
+  const freshM = await trP.loadMeta();
+  const polluted = {
+    ...structuredClone(freshM),
+    phase: 'blind', blindStage: 'pre', si: 37, blindBi: 1, bi: NaN,
+    blindCands: [{ ...freshM.champion }, { ...freshM.champion, heading_kp: freshM.champion.heading_kp + 0.1 }],
+    blindPrePer: [[], []],
+    champBlind: { geneKey: 'keep-me', per: Array(200).fill(7), s: { valScore: 180 } },
+    blindBiSchemaFixed: undefined,
+  };
+  const { ctx: ctxFix, store } = makeMockCtx({ state: polluted });
+  const trFix = new RsiTrainer(ctxFix, {});
+  const mFix = await trFix.loadMeta();
+  ok('loadMeta one-time repair resets NaN-polluted blind phase to clean prepare and removes legacy bi field',
+    mFix.phase === 'prepare' && mFix.blindStage === 'incumbent' && mFix.blindBi === 0 && mFix.si === 0 &&
+    mFix.blindBiSchemaFixed === true && !('bi' in mFix) && mFix.champBlind?.geneKey === 'keep-me');
+
+  // Idempotency: subsequent loadMeta must NOT wipe normal in-progress phase again
+  mFix.phase = 'train'; mFix.ci = 2; mFix.si = 5;
+  store.set('state', structuredClone(mFix));
+  const mAgain = await trFix.loadMeta();
+  ok('blindBi one-time schema fix is idempotent (does not wipe later in-progress generations)', mAgain.phase === 'train' && mAgain.ci === 2 && mAgain.si === 5);
+
+  // getStatus progress finite during blind pre
+  const stPre = await trFix.getStatus({ ...mFix, phase: 'blind', blindStage: 'pre', blindBi: 1, si: 20, blindCands: [{}, {}, {}] });
+  ok('getStatus blind pre reports finite phase_done/phase_progress (never JSON-null from NaN)',
+    Number.isFinite(stPre.phase_done) && Number.isFinite(stPre.phase_progress) && stPre.phase_done === (stPre.phase_total / 3) + 20);
+
+  // Real runBoundedSlice stepping across candidate boundary via blindBi (2 real episodes)
+  const { ctx: ctxRun } = makeMockCtx();
+  const trRun = new RsiTrainer(ctxRun, {});
+  const m = await trRun.loadMeta();
+  m.phase = 'blind'; m.blindStage = 'pre'; m.blindBi = 0; m.si = BLIND_CORE_N - 1;
+  m.blindCands = [{ ...m.champion }, { ...m.champion, heading_kp: m.champion.heading_kp + 0.25 }];
+  const baseMask = 1 | 2 | 4 | 128 | 256 | 512;
+  m.blindPrePer = [Array(BLIND_CORE_N - 1).fill(baseMask), []];
+  m.autoSliceEpisodes = 2; m.cfg.sliceEpisodes = 3; m.sliceBudgetMs = 60000;
+  await trRun.runBoundedSlice(m);
+  ok('blind pre advances blindBi 0->1 and writes per-candidate arrays m.blindPrePer[0]/[1] without NaN index',
+    m.blindBi === 1 && m.si === 1 && m.blindPrePer[0].length === BLIND_CORE_N && m.blindPrePer[1].length === 1);
+
+  // pre -> final boundary (blindBi >= blindCands.length) with 0 extra episodes
+  m.blindPrePer = [Array(BLIND_CORE_N).fill(baseMask), Array(BLIND_CORE_N).fill(baseMask)];
+  m.champBlind = { geneKey: 'test', per: Array(200).fill(baseMask), s: { valScore: 180 } };
+  m.blindBi = m.blindCands.length;
+  await trRun.runBoundedSlice(m);
+  ok('blind pre completes via blindBi bound and transitions to final with blindBi=0 and si=coreN',
+    m.phase === 'blind' && m.blindStage === 'final' && m.blindBi === 0 && m.si === BLIND_CORE_N && m.blindFinalIdx.length >= 1);
+
+  // final -> usv30/finalize boundary (blindBi >= blindFinalIdx.length) with 0 extra episodes
+  m.blindFinalIdx = [0];
+  m.blindFinalPer = [Array(200).fill(baseMask)];
+  m.blindBi = 1;
+  m.usvQueue = []; m.usvIdx = 0; m.usvResults = [];
+  await trRun.runBoundedSlice(m);
+  ok('blind final completes via blindBi bound and leaves blind phase without hanging',
+    m.phase !== 'blind' && Number.isFinite(m.si));
+}
+
 console.log(`\nALL ${checks.length} TRAINER V6 GATE CHECKS PASSED`);
 process.exit(0);

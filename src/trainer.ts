@@ -52,6 +52,7 @@ interface Meta {
   blindStage: 'incumbent' | 'pre' | 'final' | 'done';
   blindCands: Gene[];
   blindBi: number;
+  blindBiSchemaFixed?: boolean;
   blindIncPer: number[];
   blindPrePer: number[][];
   blindFinalIdx: number[];
@@ -251,6 +252,24 @@ export class RsiTrainer {
         }, ...restLessons].slice(0, 160);
       }
     }
+    // One-time repair for v6 states polluted by the legacy m.bi (undeclared -> NaN) blind index bug:
+    // m.bi stayed NaN so blind pre-screen looped si=0..coreN forever on an undefined gene. Restart current
+    // generation cleanly from prepare (valid champion blind cache is still reused under same geneKey).
+    if (!merged.blindBiSchemaFixed) {
+      delete (merged as any).bi;
+      merged.blindBi = 0;
+      if (merged.phase === 'blind' || !Number.isFinite(merged.si) || !Number.isFinite(merged.blindBi)) {
+        merged.phase = 'prepare';
+        merged.blindStage = 'incumbent'; merged.blindBi = 0; merged.si = 0;
+        merged.blindCands = []; merged.blindIncPer = []; merged.blindPrePer = [];
+        merged.blindFinalIdx = []; merged.blindFinalPer = [];
+        merged.blindResultsFinal = []; merged.blindPassed = []; merged.lastBlindGate = null;
+        merged.usvQueue = []; merged.usvIdx = 0; merged.usvResults = []; merged.usvAcc = emptyAcc(); merged.usvCurFailIdx = [];
+        merged.oodQueue = []; merged.oodBi = 0; merged.oodSi = 0; merged.oodPer = []; merged.oodResults = [];
+      }
+      merged.blindBiSchemaFixed = true;
+    }
+    if (!Number.isFinite(merged.blindBi)) merged.blindBi = 0;
     if (merged.usv30Last && (merged.usv30Last as any).voyage_eligible == null) merged.usv30Last = null;
     return merged;
   }
@@ -675,7 +694,7 @@ export class RsiTrainer {
 
     if (m.blindStage === 'pre') {
       while (ran < maxEp && (Date.now() - tSlice) < m.sliceBudgetMs) {
-        if (m.bi >= m.blindCands.length) {
+        if (m.blindBi >= m.blindCands.length) {
           const specsCore = this.blindSpecArray(coreN);
           const champCoreSummary = summaryFromPer(m.champBlind!.per.slice(0, coreN), specsCore);
           const ranked = m.blindCands.map((g, idx) => {
@@ -692,14 +711,14 @@ export class RsiTrainer {
         }
         if (m.si < coreN) {
           const sc = blindSpecAt(m.si);
-          const out = runEpisode(br, sc, m.blindCands[m.bi], { perception: V6_PERCEPTION });
-          if (!Array.isArray(m.blindPrePer[m.bi])) m.blindPrePer[m.bi] = [];
-          m.blindPrePer[m.bi].push(perMaskV6(out));
+          const out = runEpisode(br, sc, m.blindCands[m.blindBi], { perception: V6_PERCEPTION });
+          if (!Array.isArray(m.blindPrePer[m.blindBi])) m.blindPrePer[m.blindBi] = [];
+          m.blindPrePer[m.blindBi].push(perMaskV6(out));
           m.totalEpisodes++; m.totalSimSeconds += sc.duration_s;
           m.si++; ran++;
           await this.saveMeta(m);
         } else {
-          m.bi++; m.si = 0;
+          m.blindBi++; m.si = 0;
         }
       }
       return;
@@ -707,7 +726,7 @@ export class RsiTrainer {
 
     if (m.blindStage === 'final') {
       while (ran < maxEp && (Date.now() - tSlice) < m.sliceBudgetMs) {
-        if (m.bi >= m.blindFinalIdx.length) {
+        if (m.blindBi >= m.blindFinalIdx.length) {
           m.blindResultsFinal = m.blindFinalIdx.map((candIdx, k) => {
             const per = m.blindFinalPer[k].slice(0, blindN);
             const gene = { ...m.blindCands[candIdx] };
@@ -761,14 +780,14 @@ export class RsiTrainer {
         }
         if (m.si < blindN) {
           const sc = blindSpecAt(m.si);
-          const out = runEpisode(br, sc, m.blindCands[m.blindFinalIdx[m.bi]], { perception: V6_PERCEPTION });
-          if (!Array.isArray(m.blindFinalPer[m.bi])) m.blindFinalPer[m.bi] = [];
-          m.blindFinalPer[m.bi].push(perMaskV6(out));
+          const out = runEpisode(br, sc, m.blindCands[m.blindFinalIdx[m.blindBi]], { perception: V6_PERCEPTION });
+          if (!Array.isArray(m.blindFinalPer[m.blindBi])) m.blindFinalPer[m.blindBi] = [];
+          m.blindFinalPer[m.blindBi].push(perMaskV6(out));
           m.totalEpisodes++; m.totalSimSeconds += sc.duration_s;
           m.si++; ran++;
           await this.saveMeta(m);
         } else {
-          m.bi++; m.si = coreN;
+          m.blindBi++; m.si = coreN;
         }
       }
       return;
@@ -1101,8 +1120,8 @@ export class RsiTrainer {
       const bn = Math.max(80, Math.min(300, Math.round(meta.cfg.valN || 200)));
       const coreN = Math.min(BLIND_CORE_N, bn);
       if (meta.blindStage === 'incumbent') { phaseDone = meta.si; phaseTotal = bn; label = `现任冠军固定密封盲测 (${meta.si}/${bn})`; }
-      else if (meta.blindStage === 'pre') { phaseDone = meta.bi * coreN + meta.si; phaseTotal = Math.max(1, meta.blindCands.length * coreN); label = `密封盲测初赛 (${meta.si}/${coreN})`; }
-      else { phaseDone = meta.bi * (bn - coreN) + (meta.si - coreN); phaseTotal = Math.max(1, meta.blindFinalIdx.length * (bn - coreN)); label = `密封盲测决赛复核 (${meta.si}/${bn})`; }
+      else if (meta.blindStage === 'pre') { phaseDone = meta.blindBi * coreN + meta.si; phaseTotal = Math.max(1, meta.blindCands.length * coreN); label = `密封盲测初赛 (${meta.si}/${coreN})`; }
+      else { phaseDone = meta.blindBi * (bn - coreN) + (meta.si - coreN); phaseTotal = Math.max(1, meta.blindFinalIdx.length * (bn - coreN)); label = `密封盲测决赛复核 (${meta.si}/${bn})`; }
     }
     else if (meta.phase === 'usv30') { phaseDone = meta.usvIdx * 30 + meta.si; phaseTotal = Math.max(30, meta.usvQueue.length * 30); label = `USV-30 有效航次≥95% 硬门槛核验 (${meta.usvIdx}/${meta.usvQueue.length || 1} 组)`; }
     else if (meta.phase === 'ood') { const on = meta.oodN || 60; phaseDone = meta.oodBi * on + meta.oodSi; phaseTotal = Math.max(1, (meta.oodQueue.length || 1) * on); label = `滚动外分布(OOD)泛化核验 G${meta.generation} (${meta.oodBi}/${meta.oodQueue.length || 1} 组)`; }
