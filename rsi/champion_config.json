@@ -1,5 +1,5 @@
 {
-  "updated_at": "2026-12-28T10:35:37.983Z",
+  "updated_at": "2026-12-28T10:36:14.457Z",
   "source": "cloudflare-durable-object-rsi",
   "architecture": "USV Sim Lab native RK4 (50Hz) + SensorSuite (TS) × marine-autonomy WASM (NDJSON in-memory bridge, TCP-equivalent)",
   "anti_cheat": "Decision layer consumes SensorObservation-derived fields only; truth used solely for metrics and NED/WGS84 conversion.",
