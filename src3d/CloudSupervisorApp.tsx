@@ -332,10 +332,10 @@ export function CloudSupervisorApp() {
       };
       ws.onclose = () => {
         setConn('closed');
-        if (Date.now() - openedAtMs > 15000) retryMs = 1500;
+        if (Date.now() - openedAtMs > 8000) retryMs = 800;
         if (reconnectTimer !== null) clearTimeout(reconnectTimer);
         reconnectTimer = setTimeout(connect, retryMs);
-        retryMs = Math.min(8000, Math.round(retryMs * 1.6));
+        retryMs = Math.min(2500, Math.round(retryMs * 1.5));
       };
     };
     connect();
