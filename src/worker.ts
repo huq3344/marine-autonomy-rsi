@@ -8,6 +8,7 @@ import { FAMILIES, generateScenario, mutateScenario, RNG, makeFault, ALL_FAULTS,
 import { WasmBridge, runEpisode } from './rsi/evaluator.ts';
 import { baseGene, type Gene } from './rsi/genes.ts';
 import { TRAIN_PERCEPTION } from './rsi/raw_perception.ts';
+import { CURATED_CHARTS, getCuratedBundleById } from './rsi/chart_source.ts';
 
 export { RsiTrainer } from './trainer.ts';
 export { Live3D } from './live3d_do.ts';
@@ -51,6 +52,67 @@ export default {
           transport: 'Rust marine-autonomy compiled to WASM (NDJSON in-memory bridge, TCP-protocol identical)',
           physics: 'USV Sim Lab native RK4 50Hz + SensorSuite + 11 fault types (unmodified logic)',
           endpoints: ['/api/status', '/api/start', '/api/pause', '/api/config', '/api/inject', '/api/preview', '/api/sync', '/api/reset-champion'],
+        });
+      }
+
+      // OpenSeaMap electronic nautical chart endpoints (same-origin tile proxy + real vector bundles)
+      if (path.startsWith('/api/chart/tile/')) {
+        const m = path.match(/^\/api\/chart\/tile\/(base|seamark)\/(\d+)\/(\d+)\/(\d+)\.png$/);
+        if (!m) return json({ ok: false, error: 'invalid tile path, expected base|seamark/{z}/{x}/{y}.png' }, 400);
+        const layer = m[1], z = Number(m[2]), x = Number(m[3]), y = Number(m[4]);
+        if (z < 0 || z > 19 || x < 0 || y < 0 || x >= 2 ** z || y >= 2 ** z) return json({ ok: false, error: 'tile out of range' }, 400);
+        const cache = (caches as any).default;
+        const cacheKey = new Request(`https://chart-tile-cache.internal/${layer}/${z}/${x}/${y}.png`);
+        const hit = await cache.match(cacheKey);
+        if (hit) {
+          const h = new Headers(hit.headers);
+          h.set('Access-Control-Allow-Origin', '*');
+          h.set('X-Chart-Cache', 'HIT');
+          return new Response(hit.body, { status: 200, headers: h });
+        }
+        const upstream = layer === 'base'
+          ? `https://t2.openseamap.org/tile/${z}/${x}/${y}.png`
+          : `https://tiles.openseamap.org/seamark/${z}/${x}/${y}.png`;
+        try {
+          const r = await fetch(upstream, {
+            headers: { 'User-Agent': 'marine-autonomy-rsi/1.0 (OpenSeaMap nautical chart viewer)' },
+            cf: { cacheTtl: 86400 },
+            signal: AbortSignal.timeout(12000),
+          } as any);
+          if (!r.ok) return new Response('OpenSeaMap upstream tile unavailable', { status: 502, headers: { 'Access-Control-Allow-Origin': '*' } });
+          const buf = await r.arrayBuffer();
+          const out = new Response(buf, {
+            status: 200,
+            headers: {
+              'Content-Type': 'image/png', 'Cache-Control': 'public, max-age=86400',
+              'Access-Control-Allow-Origin': '*', 'X-Chart-Cache': 'MISS',
+              'X-Chart-Attribution': 'OpenSeaMap / OpenStreetMap contributors (ODbL)',
+            },
+          });
+          ctx.waitUntil(cache.put(cacheKey, out.clone()));
+          return out;
+        } catch {
+          return new Response('OpenSeaMap upstream fetch error', { status: 502, headers: { 'Access-Control-Allow-Origin': '*' } });
+        }
+      }
+      if (path === '/api/chart/presets') {
+        return new Response(JSON.stringify({
+          ok: true,
+          attribution: '© OpenStreetMap contributors (ODbL) · © OpenSeaMap contributors · Natural Earth (Public Domain)',
+          layers: {
+            base_template: '/api/chart/tile/base/{z}/{x}/{y}.png',
+            seamark_template: '/api/chart/tile/seamark/{z}/{x}/{y}.png',
+            upstream_base: 'https://t2.openseamap.org/tile/{z}/{x}/{y}.png',
+            upstream_seamark: 'https://tiles.openseamap.org/seamark/{z}/{x}/{y}.png',
+          },
+          presets: CURATED_CHARTS.map((b) => ({ id: b.id, name: b.name, description: b.description, center: b.center, radius_km: b.radius_km, attribution: b.attribution })),
+        }), { status: 200, headers: { ...CORS, 'Cache-Control': 'public, max-age=3600' } });
+      }
+      if (path === '/api/chart/bundle' && req.method === 'GET') {
+        const id = url.searchParams.get('id') || 'zhoushan';
+        const bundle = getCuratedBundleById(id) || CURATED_CHARTS[0];
+        return new Response(JSON.stringify({ ok: true, bundle }), {
+          status: 200, headers: { ...CORS, 'Cache-Control': 'public, max-age=3600' },
         });
       }
 
@@ -150,6 +212,15 @@ export default {
         });
         const text = await resp.text();
         return new Response(text, { status: resp.status, headers: CORS });
+      }
+      if ((path === '/api/live3d/ais-config' && req.method === 'POST') || (path === '/api/live3d/load-chart' && req.method === 'POST')) {
+        const id = env.LIVE3D.idFromName('global-live3d-supervisor');
+        const doStub = env.LIVE3D.get(id);
+        const sub = path.endsWith('ais-config') ? '/ais-config' : '/load-chart';
+        const resp = await doStub.fetch('https://internal' + sub, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: await req.text(),
+        });
+        return new Response(await resp.text(), { status: resp.status, headers: CORS });
       }
       if (path === '/api/live3d/status') {
         const id = env.LIVE3D.idFromName('global-live3d-supervisor');

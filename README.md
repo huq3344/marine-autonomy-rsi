@@ -157,3 +157,47 @@ node scripts/test_sil_hil.mjs --only-hil # 仅重跑 UDP HIL 段
 **实船分级试验规程（带安全员跟船）**：详见 [`docs/HIL_AND_SEA_TRIAL_PLAN.md`](docs/HIL_AND_SEA_TRIAL_PLAN.md)，涵盖 RS-422 / CAN ISO 11783 物理接线映射与 PGN 表、PC-to-PC HIL 升级到真实串口/CAN 硬件 HIL 台架的验收项、G0 系泊静态 → G1 港池低速（拖缆保护）→ G2 港池开阔段 → G3 开阔水域单/多船避碰（安全里程门槛）→ G4 扩大 ODD 包络的分级规程、L0 独立硬件急停与人工接管优先级、强制终止触发器与出海检查单。
 
 > 现实边界说明：当前已完成的是数字孪生闭环、船型辨识方法验证与「跨进程真实 socket」软件 HIL。真正进入实船前，还必须完成目标实船的实测回转数据参数标定、物理 RS-422/CAN 硬件在环 24h soak 测试以及经海事/港口报备的随船安全员分级海试。
+
+## 真实电子海图（OpenSeaMap / OSM）+ 实时 AIS（Pelyr OPEN-AIS）与防穿岛
+
+> 全部扩展位于自有 `src/rsi/`、`src/live3d_do.ts`、`src/worker.ts`、`src3d/` 与 Pages Functions；Rust `marine-autonomy` 原 `.rs` 与 USV Sim Lab 原目录源码保持零修改。
+
+### 1. 修复「3D 船舶直接穿过岛体」根因
+
+- **根因**：旧 3D 视图调用了 USV 库的 `createEnvironmentProps()`，其中包含 4 座纯装饰椭球假山（灰色山体+橄榄绿顶盖）和 6 个装饰浮标；它们不在 `no_go_zones` 中，既不送入 Rust 避障，也没有物理阻挡。同时旧统计按时间步累加 `collisions / fenceBreaches`，一次进入会刷成数千次。
+- **修复（双保险）**：
+  1. 彻底移除装饰假岛/假浮标；3D 障碍物由与 Rust `no_go_zones` **完全相同**的海图矢量多边形三角剖分生成实体地形（岛顶、倾斜岩壁裙边、岸线环），外加 IALA 色灯浮标/灯塔模型与 OpenSeaMap 海图纹理海面投影。实现「看到的岛体 = 决策避障几何 = 物理碰撞边界」三者一致。
+  2. 仿真物理层加入终端防搁浅操舵护栏（前方陆地净距 <95m 自动选最优偏转并限速）与非穿透搁浅碰撞解算 `resolveSolidGrounding`（侵入实体多边形时沿最短出口法线推回船体半径 6m 外并衰减速度）；碰撞/搁浅/越界改为接触上升沿计数（一次搁浅只记 1 次）。
+
+### 2. 真实开放海图接入
+
+- **2D 交互海图**（`src3d/OpenChartMap.tsx`）：Web-Mercator 绘制 OpenSeaMap 底图 `t2.openseamap.org/tile/...` 与航标层 `tiles.openseamap.org/seamark/...`，支持拖拽、滚轮以光标为中心缩放（Z11–Z17）、跟随本船/复位海区、比例尺与经纬度读数；叠加矢量岛礁轮廓、A* 水道规划航线、本船航向与航迹、真实 AIS 船位/COG 速度矢量/龄期与 DR 标记。默认主视图提供「真实海图 + 3D」「真实海图 OpenSeaMap」「3D 海浪视图」及旧 ECDIS 对照切换。
+- **3D 海面海图投影**：可选 OpenSeaMap 底图与航标层 Web-Mercator 海面纹理叠加（默认关闭以免低倍率瓦片放大的文字遮挡真实 3D 岛体，可通过视图栏「3D 海图投影」手动开启）。
+- **矢量岛礁与航线**：4 个真实海域预烘焙矢量库（舟山桃花岛水道、珠江口内伶仃洋、新加坡海峡、香港南丫岛西博寮水道；纯 Overpass OSM `natural=coastline` ±7.4km 岸线 + `reef/shoal` + `seamark:type`，不使用粗糙 Natural Earth 多边形）。多边形由确定性有向链端点距离升序拼接 + 7.1km 周界 CCW 径向闭合 + 内部网格探针陆侧投票 + Douglas–Peucker 保角点简化与非自交检查生成，保证与 OpenSeaMap 瓦片 1:1 对位；航线由真实陆地多边形外水域栅格 A* 规划（陆地净距 ≥70m），内置到 `src/rsi/curated_charts.ts` 与 `/api/chart/presets`、`/api/chart/bundle?id=...`，加载海图场景不依赖在线 Overpass。WS 帧中的静态 `no_go_zones`/`seamarks` 按 1Hz 全量发送（其余帧前端沿用上帧副本），兼顾兼容与带宽。
+- **瓦片同源代理与缓存**：Worker `/api/chart/tile/{base|seamark}/{z}/{x}/{y}.png` 使用 `caches.default` 边缘缓存（24h）并带 ODbL 署名头；Pages Function `/api/*` 同源网关保留瓦片缓存头，浏览器端还保留 OpenSeaMap 直连回退。
+- **海图模式切换**：控制条「真实海图」+ 海域下拉框，WS `set_live_options { mode: 'chart', chartAreaId, immediate: true }` 或 `POST /api/live3d/load-chart { area_id }`；原「AI 随机新场景」「USV-30 对照」保持不变。
+
+### 3. 实时 AIS 数据源：Pelyr OPEN-AIS（替代即将停服的 AISstream）
+
+- **选型说明**：AISstream.io 官方宣布 **2026-12-31 停止服务**，故主实时 AIS 源改为 **Pelyr OPEN-AIS**（`https://api.pelyr.com/v1/vessels`）。
+- **认证与限速**：Header `Authorization: Bearer pk_...`（严禁放 query），免费档每 60s 滑窗 2 次请求（含 304），本系统按 **32s 最小间隔**轮询并带 ETag `If-None-Match`、429 `Retry-After` 退避、20s 超时保护。真实 AIS 船位按 COG/SOG 航位推算外推，超过 40s 标记 `is_dr`（琥珀色显示），超过 900s 剔除。
+- **单位**：`sog` 官方单位为节（kn），桥内统一乘 `1/1.94384449244` 转 m/s；经纬度 WGS84 转换使用 WGS-84 椭球曲率半径精确反算。
+- **密钥安全**：API Key 仅保存在 Live3D Durable Object 私有存储（或 Worker secret `AIS_API_KEY`），状态接口与 WS 广播只下发 `configured` 布尔值与状态文本，**绝不下发明文**；输入框使用 `type=password`。
+- **反作弊边界**：真实 AIS 作为**外部 AIS 无线电传感器数据**进入三条感知链路（`raw_plots` 的 `kind:'ais'` 点迹、`nmea` 模式经 Rust `encode_ais_vdm` 生成 `$AIVDM`/PGN129038 进 `SensorFeed` → `TrackManager`、或直接 `observations`），绝不放入 `sim.targets` 物理真值列表。3D 与 2D 海图上的真实 AIS 船模由独立投影层渲染。
+- **配置方式**：
+  1. 3D 监督台右侧「实时 AIS（Pelyr OPEN-AIS）」卡片粘贴免费 Key（申请：<https://dashboard.pelyr.com/stream>，需单独开启 `https` 权限）；
+  2. 或调用 `POST /api/live3d/ais-config { "provider": "pelyr", "apiKey": "pk_...", "bboxRadiusKm": 8 }`；
+  3. 或由部署者执行 `npx wrangler secret put AIS_API_KEY`（`live3d_do.ts` 优先读取服务端 secret，其次读取 DO 中保存的 Key）。
+
+### 4. 许可署名与现实边界
+
+- 数据许可：**© OpenSeaMap contributors、© OpenStreetMap contributors (ODbL)**。页面与海图角落均展示署名。
+- 开放海图基于 OSM 众包岸线，**仅供数字孪生仿真与辅助态势参考，不能替代官方 ENC（IHO S-57/S-101）及航海通告用于实船法定导航**。Pelyr 免费档为非商业用途、无 SLA，船位为分钟级快照而非高频连续流。
+
+复现验证：
+```bash
+node scripts/test_chart_geometry.mjs   # 4 海域 × 10 种子航线水域合法性 + 实体防穿透推出
+node scripts/test_ais_live.mjs         # Pelyr 单位换算/过滤/DR/限速/密钥零泄露单测
+node scripts/build_supervisor.mjs      # 构建真实海图 + 3D 监督台到 pages/supervisor/
+node scripts/smoke_chart_ais.mjs <URL> # 本地 Miniflare 或线上 WS/REST/瓦片代理冒烟
+```

@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Twin3DSpeedView as Twin3DView } from './Twin3DSpeedView';
+import { OpenChartMap } from './OpenChartMap';
 import { NauticalChartCanvas } from '@usv/components/NauticalChartCanvas';
 
 import type {
@@ -23,9 +24,11 @@ interface ChartPack {
   targets: TargetState[];
   est_trail: NedPoint[];
   depth_m: number | null;
+  real_ais?: any[];
+  fused_tracks?: any[];
 }
 
-type ViewMode = 'split' | 'chart' | 'twin3d';
+type ViewMode = 'open_split' | 'openchart' | 'split' | 'chart' | 'twin3d';
 
 interface RustPack {
   desired_heading_deg: number;
@@ -45,6 +48,9 @@ interface RustPack {
   failsafe: boolean;
   explanation: string;
   objectives: { waypoint: number; speed: number; cpa: number; colregs: number; fuel: number; smooth: number };
+  shield_intervention_count?: number;
+  shield_using_baseline?: boolean;
+  shield_reason?: string;
 }
 
 interface MetaInfo {
@@ -62,10 +68,19 @@ interface MetaInfo {
   mock_rudder_hold: boolean;
   pass_now: boolean;
   rule_cited_live: boolean;
-  live: { min_range_m: number; max_xte_m: number; collisions: number; fence_breaches: number };
+  live: { min_range_m: number; max_xte_m: number; collisions: number; fence_breaches: number; groundings?: number; land_guard_count?: number; land_guard_active?: boolean };
   perception?: { mode: string; fused_count: number; raw_count: number; bad_sentences: number; fused_tracks?: any[] };
   family?: string; model?: string; tag?: string;
-  mode?: 'ai_random' | 'usv30';
+  mode?: 'ai_random' | 'usv30' | 'chart';
+  chart_mode?: boolean;
+  chart_area_id?: string;
+  chart_areas?: Array<{ id: string; name: string; description?: string }>;
+  ais_live?: {
+    provider: 'off' | 'pelyr'; configured: boolean; enabled: boolean; connected: boolean;
+    state: string; status_text: string; bbox_radius_km: number; last_poll_at: string | null;
+    next_poll_at: string | null; last_http_status: number | null; vessels_cached: number;
+    vessels_in_view: number; dr_count: number; attribution: string; min_real_ais_range_m?: number | null;
+  };
   family_filter?: string; fault_filter?: string; intensity?: number;
   use_latest_champion?: boolean; viewers?: number;
   applied_gene?: Record<string, number | string>;
@@ -144,8 +159,12 @@ export function CloudSupervisorApp() {
   const [chart, setChart] = useState<ChartPack | null>(null);
   const [viewMode, setViewMode] = useState<ViewMode>(() => {
     const v = new URLSearchParams(location.search).get('view');
-    return v === 'chart' || v === 'twin3d' ? v : 'split';
+    return v === 'openchart' || v === 'open_split' || v === 'split' || v === 'chart' || v === 'twin3d' ? v : 'open_split';
   });
+  const [showChartOverlay, setShowChartOverlay] = useState(false);
+  const [aisKeyInput, setAisKeyInput] = useState('');
+  const [aisKeySavedMsg, setAisKeySavedMsg] = useState('');
+  const [aisRadiusKm, setAisRadiusKm] = useState(8);
   const [showLayers, setShowLayers] = useState({
     trails: true,
     cpa: true,
@@ -182,7 +201,17 @@ export function CloudSupervisorApp() {
         try {
           const msg = JSON.parse(ev.data);
           if (msg.type === 'frame') {
-            setSnapshot(msg.snapshot);
+            setSnapshot((prev: any) => {
+              if (msg.snapshot.no_go_zones && (!msg.snapshot.chart_info || msg.snapshot.chart_info.seamarks)) return msg.snapshot;
+              if (!prev) return msg.snapshot;
+              return {
+                ...msg.snapshot,
+                no_go_zones: msg.snapshot.no_go_zones ?? prev.no_go_zones ?? [],
+                chart_info: msg.snapshot.chart_info
+                  ? { ...prev.chart_info, ...msg.snapshot.chart_info, seamarks: msg.snapshot.chart_info.seamarks ?? prev.chart_info?.seamarks ?? [] }
+                  : prev.chart_info,
+              };
+            });
             if (msg.chart) setChart(msg.chart);
             setRust(msg.rust);
             setMeta(msg.meta);
@@ -220,9 +249,22 @@ export function CloudSupervisorApp() {
   const switchView = (mode: ViewMode) => {
     setViewMode(mode);
     const u = new URL(location.href);
-    if (mode === 'split') u.searchParams.delete('view');
+    if (mode === 'open_split') u.searchParams.delete('view');
     else u.searchParams.set('view', mode);
     window.history.replaceState(null, '', u.toString());
+  };
+
+  const saveAisKey = () => {
+    const k = aisKeyInput.trim();
+    if (!k) {
+      setAisKeySavedMsg('请输入 pk_ 开头的免费 API Key');
+      setTimeout(() => setAisKeySavedMsg(''), 4000);
+      return;
+    }
+    send({ type: 'set_ais_config', provider: 'pelyr', apiKey: k, bboxRadiusKm: aisRadiusKm });
+    setAisKeyInput('');
+    setAisKeySavedMsg('已发送至云端保存并触发拉取（密钥不会回显）');
+    setTimeout(() => setAisKeySavedMsg(''), 5000);
   };
 
   const layerLabels: Array<{ key: keyof typeof showLayers; label: string }> = [
@@ -267,16 +309,34 @@ export function CloudSupervisorApp() {
 
       {/* AI 场景生成与最新冠军参数控制条（默认 AI 随机生成新场景，绝不只循环 30 场景） */}
       <div className="shrink-0 border-b border-[#1E293B] bg-[#0D1626] px-3 py-2 flex flex-wrap items-center gap-2 text-[11px]">
-        <div className="flex items-center gap-1 mr-1">
+        <div className="flex items-center gap-1 mr-1 flex-wrap">
+          <button
+            onClick={() => { send({ type: 'set_live_options', mode: 'chart', immediate: true }); if (viewMode === 'chart' || viewMode === 'split') switchView('open_split'); }}
+            className={`px-2.5 py-1 rounded border cursor-pointer font-semibold ${meta?.mode === 'chart' ? 'bg-emerald-950 border-emerald-500 text-emerald-200' : 'bg-[#131C2E] border-slate-700 text-slate-300 hover:border-emerald-500'}`}
+            title="加载 OpenSeaMap 真实海图岛礁几何与真实水道航线（陆地为非穿透实体）"
+          >真实海图</button>
           <button
             onClick={() => send({ type: 'set_live_options', mode: 'ai_random', immediate: true })}
-            className={`px-2.5 py-1 rounded border cursor-pointer font-semibold ${meta?.mode !== 'usv30' ? 'bg-cyan-950 border-cyan-500 text-cyan-200' : 'bg-[#131C2E] border-slate-700 text-slate-400'}`}
+            className={`px-2.5 py-1 rounded border cursor-pointer font-semibold ${meta?.mode === 'ai_random' ? 'bg-cyan-950 border-cyan-500 text-cyan-200' : 'bg-[#131C2E] border-slate-700 text-slate-400'}`}
           >AI 随机新场景</button>
           <button
             onClick={() => send({ type: 'set_live_options', mode: 'usv30', immediate: true })}
             className={`px-2 py-1 rounded border cursor-pointer ${meta?.mode === 'usv30' ? 'bg-amber-950 border-amber-500 text-amber-200' : 'bg-[#131C2E] border-slate-700 text-slate-400'}`}
-            title="仅用于团队对照演示；默认使用 AI 随机新场景"
+            title="仅用于团队对照演示"
           >USV-30 对照</button>
+          {meta?.mode === 'chart' && (
+            <select
+              value={meta.chart_area_id ?? 'zhoushan'}
+              onChange={(e) => { send({ type: 'set_live_options', mode: 'chart', chartAreaId: e.target.value, immediate: true }); switchView('open_split'); }}
+              className="bg-emerald-950/60 border border-emerald-600/60 rounded px-2 py-1 text-emerald-100 text-[11px] font-semibold"
+              title="选择真实开放海图海域"
+              data-testid="chart-area-select"
+            >
+              {(meta.chart_areas ?? [{ id: 'zhoushan', name: '舟山群岛·桃花岛水道' }]).map((a) => (
+                <option key={a.id} value={a.id}>{a.name}</option>
+              ))}
+            </select>
+          )}
         </div>
         <select value={injFamily} onChange={(e) => setInjFamily(e.target.value)} className="bg-[#08101E] border border-slate-700 rounded px-2 py-1 text-slate-200 text-[11px]">
           <option value="random">族：课程权重随机</option>
@@ -290,9 +350,10 @@ export function CloudSupervisorApp() {
           <span className="font-mono text-cyan-300 w-7">{injIntensity.toFixed(2)}</span>
         </label>
         <button
-          onClick={() => send({ type: 'next_random', family: injFamily, fault: injFault, intensity: injIntensity })}
+          onClick={() => send({ type: 'next_random', family: injFamily, fault: injFault, intensity: injIntensity, chartAreaId: meta?.chart_area_id })}
           className="px-3 py-1 rounded bg-gradient-to-r from-sky-600 to-teal-600 text-white font-semibold cursor-pointer hover:brightness-110"
-        >🎲 立即生成下一局 AI 场景</button>
+          title={meta?.mode === 'chart' ? '在当前真实海图海域内重新规划一条水道航线' : '按上方族/故障/强度生成下一局合成场景'}
+        >{meta?.mode === 'chart' ? '🧭 下一条真实水道航线' : '🎲 立即生成下一局 AI 场景'}</button>
         <button
           onClick={() => send({ type: 'set_live_options', autoCycle: !(meta?.auto_cycle ?? true) })}
           className={`px-2.5 py-1 rounded border cursor-pointer ${meta?.auto_cycle ?? true ? 'bg-cyan-950 border-cyan-500 text-cyan-200' : 'bg-[#131C2E] border-slate-700 text-slate-300'}`}
@@ -333,9 +394,11 @@ export function CloudSupervisorApp() {
             <div className="flex items-center gap-1.5 text-[11px]">
               <span className="text-slate-400 mr-1 hidden xl:inline">主视图：</span>
               {([
-                ['split', '分屏同显（海图 + 3D）'],
-                ['chart', '电子海图 ECDIS'],
+                ['open_split', '真实海图 + 3D'],
+                ['openchart', '真实海图 OpenSeaMap'],
                 ['twin3d', '3D 海浪视图'],
+                ['split', '分屏（旧ECDIS）'],
+                ['chart', '旧电子海图'],
               ] as Array<[ViewMode, string]>).map(([mode, label]) => (
                 <button
                   key={mode}
@@ -350,51 +413,96 @@ export function CloudSupervisorApp() {
                 </button>
               ))}
             </div>
-            {viewMode !== 'twin3d' && (
-              <div className="flex items-center gap-3 text-[11px] text-slate-300">
-                {layerLabels.map((it) => (
-                  <label key={it.key} className="flex items-center gap-1 cursor-pointer select-none whitespace-nowrap">
-                    <input
-                      type="checkbox"
-                      checked={showLayers[it.key]}
-                      onChange={(e) => setShowLayers({ ...showLayers, [it.key]: e.target.checked })}
-                      className="accent-cyan-500"
-                    />
-                    <span>{it.label}</span>
-                  </label>
-                ))}
-              </div>
-            )}
+            <div className="flex items-center gap-3 text-[11px] text-slate-300 flex-wrap">
+              {(viewMode === 'split' || viewMode === 'chart') && layerLabels.map((it) => (
+                <label key={it.key} className="flex items-center gap-1 cursor-pointer select-none whitespace-nowrap">
+                  <input
+                    type="checkbox"
+                    checked={showLayers[it.key]}
+                    onChange={(e) => setShowLayers({ ...showLayers, [it.key]: e.target.checked })}
+                    className="accent-cyan-500"
+                  />
+                  <span>{it.label}</span>
+                </label>
+              ))}
+              {viewMode !== 'twin3d' && viewMode !== 'chart' && (
+                <label className="flex items-center gap-1 cursor-pointer select-none whitespace-nowrap">
+                  <input
+                    type="checkbox"
+                    checked={showLayers.trails}
+                    onChange={(e) => setShowLayers({ ...showLayers, trails: e.target.checked })}
+                    className="accent-cyan-500"
+                  />
+                  <span>航迹</span>
+                </label>
+              )}
+              {viewMode !== 'chart' && (
+                <label className="flex items-center gap-1 cursor-pointer select-none whitespace-nowrap" title="在 3D 海面投影 OpenSeaMap 海图与航标瓦片">
+                  <input type="checkbox" checked={showChartOverlay} onChange={(e) => setShowChartOverlay(e.target.checked)} className="accent-emerald-500" />
+                  <span className="text-emerald-300">3D 海图投影</span>
+                </label>
+              )}
+            </div>
           </div>
 
           <div className="flex-1 min-h-0 flex">
             {viewMode !== 'twin3d' && (
               <div className="flex-1 min-w-0 flex flex-col border-r border-[#1E293B]">
                 <div className="h-8 shrink-0 px-2.5 bg-[#0E1522] border-b border-[#1E293B] flex items-center justify-between text-[11px] font-mono text-slate-300 gap-2 overflow-hidden whitespace-nowrap">
-                  <span className="text-cyan-300 font-semibold">电子海图 / ECDIS 态势</span>
-                  <span className="text-slate-400 hidden lg:inline">
-                    水深 {chart?.depth_m != null ? `${chart.depth_m.toFixed(1)}m` : '—'} · 估计位置偏差 {estDevM.toFixed(1)}m
-                  </span>
-                  <span className="text-rose-300/90 hidden xl:inline">粉色十字=GNSS观测 · 青色船=真值</span>
+                  {viewMode === 'openchart' || viewMode === 'open_split' ? (
+                    <>
+                      <span className="text-emerald-300 font-semibold">真实电子海图 OpenSeaMap + 实时 AIS 态势</span>
+                      <span className="text-slate-400 hidden lg:inline">
+                        {(snapshot as any)?.chart_info?.land_poly_count != null ? `海图实体岛礁/浅滩 ${(snapshot as any).chart_info.land_poly_count} 处` : '非海图模式'} · 估计位置偏差 {estDevM.toFixed(1)}m
+                      </span>
+                      <span className="text-emerald-300/90 hidden xl:inline">绿箭=真实 AIS · 琥珀=DR 推算</span>
+                    </>
+                  ) : (
+                    <>
+                      <span className="text-cyan-300 font-semibold">电子海图 / ECDIS 态势</span>
+                      <span className="text-slate-400 hidden lg:inline">
+                        水深 {chart?.depth_m != null ? `${chart.depth_m.toFixed(1)}m` : '—'} · 估计位置偏差 {estDevM.toFixed(1)}m
+                      </span>
+                      <span className="text-rose-300/90 hidden xl:inline">粉色十字=GNSS观测 · 青色船=真值</span>
+                    </>
+                  )}
                 </div>
                 <div className="flex-1 min-h-0 flex flex-col overflow-hidden" data-testid="lab-chart-pane">
                   {snapshot && chart ? (
-                    <NauticalChartCanvas
-                      simState={chart.simState}
-                      obs={chart.obs}
-                      decision={chart.decision}
-                      env={snapshot.env as EnvState}
-                      origin={chart.origin}
-                      waypoints={snapshot.waypoints as NedPoint[]}
-                      targets={chart.targets as TargetState[]}
-                      noGoZones={snapshot.no_go_zones as NoGoPolygon[]}
-                      ownTrail={snapshot.own_trail as NedPoint[]}
-                      replayFrame={null}
-                      toolMode="pan"
-                      onAddWaypoint={() => {}}
-                      onAddObstacle={() => {}}
-                      showLayers={showLayers}
-                    />
+                    viewMode === 'openchart' || viewMode === 'open_split' ? (
+                      <OpenChartMap
+                        origin={chart.origin}
+                        ownship={snapshot.ownship}
+                        waypoints={snapshot.waypoints as NedPoint[]}
+                        noGoZones={snapshot.no_go_zones as unknown as any[]}
+                        ownTrail={snapshot.own_trail as NedPoint[]}
+                        seamarks={(snapshot as any).chart_info?.seamarks ?? []}
+                        realAis={(chart as any).real_ais ?? []}
+                        activeWpIndex={rust?.wp_index ?? 0}
+                        areaName={(snapshot as any).chart_info?.area_name ?? meta?.scenario_name}
+                        aisStatusText={meta?.ais_live ? `${meta.ais_live.vessels_in_view} 艘在拉取范围内 · ${meta.ais_live.state === 'no_key' ? '未填 Key' : meta.ais_live.state === 'live' ? '实时在线' : meta.ais_live.state}` : undefined}
+                        aisState={meta?.ais_live?.state}
+                        showTrail={showLayers.trails}
+                        showPredictor={showLayers.prediction}
+                      />
+                    ) : (
+                      <NauticalChartCanvas
+                        simState={chart.simState}
+                        obs={chart.obs}
+                        decision={chart.decision}
+                        env={snapshot.env as EnvState}
+                        origin={chart.origin}
+                        waypoints={snapshot.waypoints as NedPoint[]}
+                        targets={chart.targets as TargetState[]}
+                        noGoZones={snapshot.no_go_zones as NoGoPolygon[]}
+                        ownTrail={snapshot.own_trail as NedPoint[]}
+                        replayFrame={null}
+                        toolMode="pan"
+                        onAddWaypoint={() => {}}
+                        onAddObstacle={() => {}}
+                        showLayers={showLayers}
+                      />
+                    )
                   ) : (
                     <div className="flex-1 flex items-center justify-center text-slate-400 text-xs">
                       正在加载电子海图数据…
@@ -404,7 +512,7 @@ export function CloudSupervisorApp() {
               </div>
             )}
 
-            {viewMode !== 'chart' && (
+            {viewMode !== 'chart' && viewMode !== 'openchart' && (
               <div className="flex-1 min-w-0 flex flex-col">
                 <div className="h-8 shrink-0 px-2.5 bg-[#0E1522] border-b border-[#1E293B] flex items-center justify-between text-[11px] font-mono text-slate-300">
                   <span className="text-cyan-300 font-semibold">3D 数字孪生海浪视图</span>
@@ -435,6 +543,7 @@ export function CloudSupervisorApp() {
                       initialPreset={initialPreset}
                       initialCamera="chase"
                       targetSpeedMs={rust?.desired_speed_ms}
+                      showChartOverlay={showChartOverlay}
                     />
                   ) : (
                     <div className="flex-1 flex items-center justify-center text-slate-400 text-sm">
@@ -556,7 +665,7 @@ export function CloudSupervisorApp() {
                     <div className={`text-sm font-bold ${meta.live.collisions + meta.live.fence_breaches > 0 ? 'text-rose-400' : 'text-emerald-300'}`}>
                       {meta.live.collisions}/{meta.live.fence_breaches}
                     </div>
-                    <div className="text-[9px] text-slate-500">禁航/碰撞样本</div>
+                    <div className="text-[9px] text-slate-500">搁浅 {meta.live.groundings ?? 0} · 碰/越界</div>
                   </div>
                 </div>
                 <div className="space-y-1.5 pt-1">
@@ -598,6 +707,91 @@ export function CloudSupervisorApp() {
                 ) : (
                   <div className="text-[10px] text-slate-400">当前为直接观测模式；点上方「感知链」按钮可切换为原始点迹融合或 NMEA/N2K 总线模式。</div>
                 )}
+              </section>
+
+              <section className="rounded border border-emerald-800/50 bg-[#0A1A18] p-3 space-y-2" data-testid="ais-live-panel">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-emerald-200">实时 AIS（Pelyr OPEN-AIS）</span>
+                  <span className={`px-1.5 py-0.5 rounded text-[10px] font-mono border ${
+                    meta.ais_live?.state === 'live'
+                      ? 'bg-emerald-950 text-emerald-300 border-emerald-500/60'
+                      : meta.ais_live?.state === 'error' || meta.ais_live?.state === 'rate_limited'
+                        ? 'bg-amber-950 text-amber-300 border-amber-500/50'
+                        : 'bg-slate-900 text-slate-300 border-slate-600/60'
+                  }`}>
+                    {meta.ais_live?.state === 'live' ? '● LIVE' : meta.ais_live?.state === 'no_key' ? '待填 Key' : meta.ais_live?.state === 'disabled' ? '已关闭' : meta.ais_live?.state ?? '…'}
+                  </span>
+                </div>
+                <div className="text-[11px] leading-snug text-emerald-100/90">
+                  {meta.ais_live?.status_text ?? '正在读取 AIS 状态…'}
+                </div>
+                {meta.ais_live && (
+                  <div className="grid grid-cols-3 gap-1.5 text-center font-mono text-[11px]">
+                    <div className="bg-[#061210] rounded p-1.5 border border-emerald-900/50">
+                      <div className="text-[9px] text-slate-400">视域真实 AIS</div>
+                      <div className="text-emerald-300 font-bold text-sm">{meta.ais_live.vessels_in_view}</div>
+                    </div>
+                    <div className="bg-[#061210] rounded p-1.5 border border-emerald-900/50">
+                      <div className="text-[9px] text-slate-400">DR 推算</div>
+                      <div className="text-amber-300 font-bold text-sm">{meta.ais_live.dr_count}</div>
+                    </div>
+                    <div className="bg-[#061210] rounded p-1.5 border border-emerald-900/50">
+                      <div className="text-[9px] text-slate-400">最近实船距</div>
+                      <div className="text-cyan-200 font-bold text-xs pt-0.5">
+                        {meta.ais_live.min_real_ais_range_m != null ? `${(meta.ais_live.min_real_ais_range_m / 1000).toFixed(2)}km` : '—'}
+                      </div>
+                    </div>
+                  </div>
+                )}
+                <div className="text-[10px] font-mono text-slate-400 flex justify-between">
+                  <span>Key 状态: {meta.ais_live?.configured ? '已配置（服务端保密）' : '未配置'}</span>
+                  <span>最近拉取: {meta.ais_live?.last_poll_at ? new Date(meta.ais_live.last_poll_at).toLocaleTimeString() : '—'}</span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="password"
+                    value={aisKeyInput}
+                    onChange={(e) => setAisKeyInput(e.target.value)}
+                    placeholder={meta.ais_live?.configured ? '已保存 Key（输入新 Key 可覆盖）' : '粘贴免费 Pelyr Key（pk_...）'}
+                    autoComplete="off"
+                    className="flex-1 min-w-0 bg-[#07110F] border border-emerald-800/60 rounded px-2 py-1 text-[11px] text-emerald-100 placeholder:text-slate-500 font-mono"
+                    data-testid="ais-key-input"
+                  />
+                  <button
+                    onClick={saveAisKey}
+                    className="px-2.5 py-1 rounded bg-emerald-700 hover:bg-emerald-600 text-white text-[11px] font-semibold cursor-pointer shrink-0"
+                    data-testid="ais-key-save"
+                  >保存</button>
+                </div>
+                <div className="flex items-center justify-between gap-1.5 text-[10px]">
+                  <label className="flex items-center gap-1 text-slate-300">
+                    范围
+                    <select
+                      value={aisRadiusKm}
+                      onChange={(e) => { const km = Number(e.target.value); setAisRadiusKm(km); send({ type: 'set_ais_config', bboxRadiusKm: km }); }}
+                      className="bg-[#07110F] border border-slate-700 rounded px-1 py-0.5 text-slate-200"
+                    >
+                      {[5, 8, 12, 20].map((km) => <option key={km} value={km}>{km} km</option>)}
+                    </select>
+                  </label>
+                  <button
+                    onClick={() => send({ type: 'set_ais_config', provider: meta.ais_live?.provider === 'off' ? 'pelyr' : 'off' })}
+                    className="px-2 py-0.5 rounded border border-slate-600 text-slate-200 hover:border-emerald-400 cursor-pointer"
+                  >{meta.ais_live?.provider === 'off' ? '开启实时 AIS' : '关闭实时 AIS'}</button>
+                  {meta.ais_live?.configured && (
+                    <button
+                      onClick={() => { send({ type: 'set_ais_config', clearKey: true }); setAisKeySavedMsg('已清除已保存的 Key'); }}
+                      className="px-2 py-0.5 rounded border border-rose-700/60 text-rose-300 hover:bg-rose-950 cursor-pointer"
+                    >清除 Key</button>
+                  )}
+                </div>
+                {aisKeySavedMsg && <div className="text-[10px] text-cyan-300">{aisKeySavedMsg}</div>}
+                <div className="text-[10px] leading-relaxed text-slate-400 border-t border-emerald-900/40 pt-1.5">
+                  免费 Key 申请：<a href="https://dashboard.pelyr.com/stream" target="_blank" rel="noreferrer" className="text-cyan-300 underline hover:text-cyan-200">dashboard.pelyr.com/stream ↗</a>（需开启 https 权限）。原 AISstream 将于 2026-12-31 停服，故改用 Pelyr。<br />
+                  免费档限速 2 次/分钟，本系统每 32s 轮询 + COG/SOG 航位推算（超过 40s 标琥珀色 DR，15 分钟剔除）。真实 AIS 作为外部 AIS 传感器报文进入感知融合链，不读仿真目标真值。{(meta.live as any).land_guard_count > 0 && (
+                    <span className="block text-emerald-300 mt-0.5">防搁浅护栏已介入 {meta.live.land_guard_count} 次（岸壁物理不可穿透）</span>
+                  )}
+                </div>
               </section>
 
               <section className="rounded border border-[#1E293B] bg-[#0E1522] p-3 space-y-2">

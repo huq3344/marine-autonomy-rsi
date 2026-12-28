@@ -19,6 +19,9 @@ export async function onRequest(context) {
   const resp = await fetch(target, init);
   const outHeaders = new Headers(resp.headers);
   outHeaders.set('Access-Control-Allow-Origin', '*');
-  outHeaders.set('Cache-Control', 'no-store');
+  // Keep long-lived edge/browser caching for static nautical chart tiles & preset bundles
+  if (!sub.startsWith('chart/tile/') && !sub.startsWith('chart/bundle') && !sub.startsWith('chart/presets')) {
+    outHeaders.set('Cache-Control', 'no-store');
+  }
   return new Response(resp.body, { status: resp.status, headers: outHeaders });
 }

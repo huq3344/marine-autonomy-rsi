@@ -48,10 +48,10 @@ import {
 import { createOceanSystem, ENV_PRESETS, sampleOceanHeight } from '@usv/twin3d/oceanShader';
 import {
   buildTargetVesselMesh,
-  createEnvironmentProps,
   rebuildNoGoZonesGroup,
   rebuildWaypointsGroup,
 } from '@usv/twin3d/trafficModels';
+import { rebuildChartTerrainGroup, rebuildSeamarkGroup, createSeaChartOverlay } from './chartOverlay3D';
 import { createUsvModel } from '@usv/twin3d/usvModel';
 import {
   computeTwinRadarEcho,
@@ -85,6 +85,7 @@ export interface Twin3DViewProps {
   initialPreset?: TwinEnvPreset;
   initialCamera?: TwinCameraMode;
   targetSpeedMs?: number;
+  showChartOverlay?: boolean;
 }
 
 const FAULT_LIST: Array<{ type: FaultType; label: string }> = [
@@ -186,6 +187,7 @@ export const Twin3DSpeedView: React.FC<Twin3DViewProps> = ({
   initialPreset = 'day',
   initialCamera = 'chase',
   targetSpeedMs,
+  showChartOverlay = false,
 }) => {
   const mountRef = useRef<HTMLDivElement>(null);
   const labelsHostRef = useRef<HTMLDivElement>(null);
@@ -203,6 +205,8 @@ export const Twin3DSpeedView: React.FC<Twin3DViewProps> = ({
   // Keep latest props & states in refs so WebGL scene never tears down on React updates
   const snapRef = useRef<Twin3DSnapshot>(snapshot);
   snapRef.current = snapshot;
+  const chartOverlayRef = useRef<boolean>(showChartOverlay);
+  chartOverlayRef.current = showChartOverlay;
   const envPresetRef = useRef<TwinEnvPreset>(envPreset);
   envPresetRef.current = envPreset;
   const camModeRef = useRef<TwinCameraMode>(camMode);
@@ -298,9 +302,11 @@ export const Twin3DSpeedView: React.FC<Twin3DViewProps> = ({
     const ocean = createOceanSystem(!isSoftwareGl);
     scene.add(ocean.skyMesh, ocean.mesh);
 
-    // Static buoys + distant coastal islands
-    const envProps = createEnvironmentProps();
-    scene.add(envProps);
+    // Real chart terrain, seamarks and OpenSeaMap chart texture overlay (NO fake decorative islands)
+    const chartTerrainGroup = new THREE.Group();
+    const seamarkGroup = new THREE.Group();
+    const seaChart = createSeaChartOverlay();
+    scene.add(chartTerrainGroup, seamarkGroup, seaChart.group);
 
     // Waypoints & no-go zone groups
     const wpGroup = new THREE.Group();
@@ -735,7 +741,7 @@ export const Twin3DSpeedView: React.FC<Twin3DViewProps> = ({
                   : isFishing
                     ? 'rgba(16,185,129,0.78)'
                     : 'rgba(56,189,248,0.5)';
-        vis.labelEl.style.borderColor = borderColor;
+        vis.labelEl.style.borderColor = (t as any).real_ais ? 'rgba(52,211,153,0.95)' : borderColor;
         vis.labelEl.style.backgroundColor = 'rgba(8,12,20,0.86)';
         vis.labelEl.style.color =
           t.kind === 'fish_cage'
@@ -765,7 +771,8 @@ export const Twin3DSpeedView: React.FC<Twin3DViewProps> = ({
         const text = isStaticHazard
           ? `${kindTag}${t.name} [${txTag}·RCS${echoPct}%] · ${t.range_m.toFixed(0)}m`
           : `${kindTag}${t.name} [${txTag}] · ${(t.speed_ms * MS2KN).toFixed(1)}kn · ${t.range_m.toFixed(0)}m · CPA ${t.cpa_m > 900 ? '—' : `${t.cpa_m.toFixed(0)}m`}`;
-        vis.labelEl.textContent = text;
+        const realTag = (t as any).real_ais ? `[实AIS${(t as any).is_dr ? '·DR' : ''}${(t as any).ais_age_s != null ? ' ' + (t as any).ais_age_s + 's' : ''}] ` : '';
+        vis.labelEl.textContent = realTag + text;
         vis.labelEl.style.display = 'block';
         let widthEst = 14;
         for (let i = 0; i < text.length; i++) widthEst += text.charCodeAt(i) > 127 ? 10 : 6;
@@ -803,7 +810,7 @@ export const Twin3DSpeedView: React.FC<Twin3DViewProps> = ({
         } else if (mode === 'topdown') {
           // Strict North-up: camera.up = (0, 0, -1) guarantees North (-Z) is EXACTLY vertical UP
           camera.up.set(0, 0, -1);
-          camera.position.set(_interpOwnPos.x, 195, _interpOwnPos.z);
+          camera.position.set(_interpOwnPos.x, (snapRef.current as any).chart_info ? 1050 : 195, _interpOwnPos.z);
         } else {
           camera.up.set(0, 1, 0);
         }
@@ -841,7 +848,7 @@ export const Twin3DSpeedView: React.FC<Twin3DViewProps> = ({
       } else if (mode === 'topdown') {
         // Strict tactical North-up view: North (-Z) is screen UP, East (+X) is screen RIGHT
         camera.up.set(0, 0, -1);
-        camera.position.set(_interpOwnPos.x, 195, _interpOwnPos.z);
+        camera.position.set(_interpOwnPos.x, (snapRef.current as any).chart_info ? 1050 : 195, _interpOwnPos.z);
         camera.lookAt(_interpOwnPos.x, 0, _interpOwnPos.z);
       }
     }
@@ -876,8 +883,14 @@ export const Twin3DSpeedView: React.FC<Twin3DViewProps> = ({
         .join('|');
       if (ngzKey !== lastNgzKey) {
         lastNgzKey = ngzKey;
-        rebuildNoGoZonesGroup(ngzGroup, snap.no_go_zones);
+        rebuildNoGoZonesGroup(ngzGroup, (snap.no_go_zones as any[]).filter((z) => !z.is_chart_obstacle));
+        rebuildChartTerrainGroup(chartTerrainGroup, snap.no_go_zones as any[]);
+        rebuildSeamarkGroup(seamarkGroup, (snap as any).chart_info?.seamarks ?? []);
       }
+      seaChart.update(
+        (snap as any).chart_info?.center ?? null,
+        chartOverlayRef.current && !!(snap as any).chart_info,
+      );
 
       // Lerp / Slerp ownship pose smoothly at 60fps from 10-25Hz snapshot
       nedToThreePos(
@@ -980,6 +993,9 @@ export const Twin3DSpeedView: React.FC<Twin3DViewProps> = ({
         v.labelEl.remove();
       });
       targetVisuals.clear();
+      seaChart.dispose();
+      disposeGroupResources(chartTerrainGroup);
+      disposeGroupResources(seamarkGroup);
     };
   }, []);
 

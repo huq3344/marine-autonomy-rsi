@@ -21,6 +21,12 @@ import { fullLabConfig, policyBlockFromGene, baseGene, type Gene } from './rsi/g
 import { SEED_CHAMPION_GENE } from './rsi/seed_champion.ts';
 import { WasmBridge } from './rsi/evaluator.ts';
 import { RawPlotGenerator, DEFAULT_PERCEPTION } from './rsi/raw_perception.ts';
+import {
+  CURATED_CHARTS, buildRealChartScenario, getCuratedBundleById,
+  minLandClearance, resolveSolidGrounding, type ChartObstaclePoly,
+} from './rsi/chart_source.ts';
+import { PelyrPoller, type LiveAisProjected } from './rsi/ais_live.ts';
+import { wgs84ToNed } from './usv_sim/coords.ts';
 
 const MANUAL_FAULT_META: Record<string, { label: string; value?: number }> = {
   gnss_loss: { label: 'GNSS 丢失' },
@@ -74,12 +80,22 @@ export class Live3D {
   private speedMult = 2.0;
   private speedExplicitlySet = false;
   private autoCycle = true;            // auto-advance to NEW AI scenarios (default ON)
-  private mode: 'ai_random' | 'usv30' = 'ai_random'; // default never loops 30
+  private mode: 'ai_random' | 'usv30' | 'chart' = 'chart'; // default real OpenSeaMap chart area
   private familyFilter = 'random';
   private faultFilter = 'none';
   private intensity = 0.55;
   private useLatestChampion = true;
   private perceptionMode: 'off' | 'raw_plots' | 'nmea' = 'raw_plots';
+  private chartMode = true;
+  private chartAreaId = 'zhoushan';
+  private chartRouteCounter = 0;
+  private aisProvider: 'off' | 'pelyr' = 'pelyr';
+  private aisApiKey = '';
+  private aisBboxRadiusKm = 9;
+  private aisPoller = new PelyrPoller();
+  private aisPollInFlight = false;
+  private aisPollTimerRealMs = 0;
+  private landGuardCount = 0;
 
   private championGene: Gene = { ...SEED_CHAMPION_GENE };
   private famWeights: number[] = FAMILIES.map(() => 1);
@@ -118,18 +134,35 @@ export class Live3D {
         this.faultFilter = saved.faultFilter ?? 'none';
         this.intensity = saved.intensity ?? 0.55;
         this.perceptionMode = saved.perceptionMode === 'off' || saved.perceptionMode === 'nmea' ? saved.perceptionMode : 'raw_plots';
+        // Protocol v4.1: upgrade live supervisor to real OpenSeaMap chart mode by default
+        this.chartMode = typeof saved.chartMode === 'boolean' ? saved.chartMode : true;
+        if (this.chartMode && this.mode !== 'usv30') this.mode = 'chart';
+        this.chartAreaId = getCuratedBundleById(saved.chartAreaId)?.id ?? saved.chartAreaId ?? 'zhoushan';
+        if (!getCuratedBundleById(this.chartAreaId)) this.chartAreaId = 'zhoushan';
+        if (saved.aisConfig) {
+          this.aisProvider = saved.aisConfig.provider === 'off' ? 'off' : 'pelyr';
+          this.aisApiKey = typeof saved.aisConfig.apiKey === 'string' ? saved.aisConfig.apiKey : '';
+          this.aisBboxRadiusKm = Math.max(3, Math.min(25, Number(saved.aisConfig.bboxRadiusKm) || 9));
+        }
         this.resultsLog = (saved.resultsLog ?? []).slice(0, 30);
         this.sessionStats = saved.sessionStats ?? this.sessionStats;
         this.recentSpecs = saved.recentSpecs ?? [];
         this.spec = saved.currentSpec ?? null;
       }
     } catch { /* fresh boot */ }
+    try {
+      const cache = await this.ctx.storage.get('live3dAisCache');
+      if (cache) this.aisPoller.loadFromStorage(cache);
+    } catch { /* optional */ }
     await this.refreshChampion(true);
-    if (this.spec) {
+    if (this.mode === 'chart' && (this.chartMode || !this.spec?.chart_meta)) {
+      await this.loadChartScenario(this.chartAreaId);
+    } else if (this.spec) {
       await this.loadScenario(this.spec, false);
     } else {
       await this.loadNextAiScenario('init');
     }
+    this.ensureAisPolling(true);
   }
 
   private async persistControl(): Promise<void> {
@@ -139,6 +172,8 @@ export class Live3D {
         autoCycle: this.autoCycle, mode: this.mode,
         familyFilter: this.familyFilter, faultFilter: this.faultFilter, intensity: this.intensity,
         perceptionMode: this.perceptionMode,
+        chartMode: this.chartMode, chartAreaId: this.chartAreaId,
+        aisConfig: { provider: this.aisProvider, apiKey: this.aisApiKey, bboxRadiusKm: this.aisBboxRadiusKm },
         resultsLog: this.resultsLog.slice(0, 30), sessionStats: this.sessionStats,
         recentSpecs: this.recentSpecs.slice(0, 20), currentSpec: this.spec,
       });
@@ -198,7 +233,22 @@ export class Live3D {
     return sc;
   }
 
+  private loadChartScenario(areaId: string): Promise<void> {
+    const bundle = getCuratedBundleById(areaId) || CURATED_CHARTS[0];
+    this.chartAreaId = bundle.id;
+    this.chartRouteCounter += 1;
+    const seed = 20260000 + ((this.chartRouteCounter * 7919 + 137) % 780000);
+    const sc = buildRealChartScenario(bundle, seed, { simTraffic: true });
+    this.mode = 'chart';
+    this.chartMode = true;
+    return this.loadScenario(sc, true);
+  }
+
   private async loadNextAiScenario(reason: string): Promise<void> {
+    if (this.mode === 'chart' || this.chartMode) {
+      await this.loadChartScenario(this.chartAreaId);
+      return;
+    }
     if (this.mode === 'usv30') {
       const idx = Math.floor(Math.random() * BENCHMARK_SCENARIOS.length);
       await this.loadScenario(BENCHMARK_SCENARIOS[idx], true);
@@ -265,7 +315,10 @@ export class Live3D {
       ownTrail: [{ north_m: sc.ownship_init.north_m, east_m: sc.ownship_init.east_m }] as any[],
       estTrail: [{ north_m: sc.ownship_init.north_m, east_m: sc.ownship_init.east_m }] as any[],
       tgtTrails: new Map<string, any[]>(),
-      minRange: Infinity, maxXte: 0, collisions: 0, fenceBreaches: 0, rules: new Set<string>(), failsafeEver: false,
+      minRange: Infinity, maxXte: 0, collisions: 0, fenceBreaches: 0, groundings: 0,
+      solidPolys: sc.no_go_zones.map((z: any) => ({ vertices: z.vertices, solid: z.solid !== false })) as ChartObstaclePoly[],
+      shipContacts: new Set<string>(), fenceContacts: new Set<string>(), wasGrounding: false, landGuardActive: false,
+      rules: new Set<string>(), failsafeEver: false,
       stepIdx: 0, completed: false, resultSent: false, completedAtMs: 0, owedSim: 0, lastRealMs: Date.now(),
     };
     this.sim.obs = sensors.observe(this.sim.state, this.sim.targets, sc.env, sc.origin, this.activeCombinedFaults(), DEFAULT_DT_S);
@@ -332,7 +385,32 @@ export class Live3D {
       }
     }
 
-    const evidenceZh = `Rust WASM 在环（冠军基因）· ${lastResp.l4_state} · 指令航向 ${desHdgDeg.toFixed(1)}° / 航速 ${(lastResp.desired_speed_ms ?? 0).toFixed(2)} m/s · 规划最小净距 ${(lastResp.plan_min_d ?? 999).toFixed(0)} m`;
+    // Merge real AIS vessels (projected from latest live reports) into 3D scene and 2D chart
+    const nowMs = Date.now();
+    const allRealAis: LiveAisProjected[] = this.aisPoller.getSnapshot(sc.origin.lat_deg, sc.origin.lon_deg, this.aisBboxRadiusKm, nowMs);
+    const realAisFor3d = allRealAis.filter((v) => Math.hypot(v.north_m - state.north_m, v.east_m - state.east_m) <= 6000);
+    let minRealAisRange = Infinity;
+    for (const v of realAisFor3d) {
+      const cpa = computeCpaTcpa(
+        { north_m: state.north_m, east_m: state.east_m }, state.heading_rad, state.sog_ms, state.cog_rad,
+        `real_ais_${v.mmsi}`, v.name, { north_m: v.north_m, east_m: v.east_m }, v.cog_deg * DEG2RAD, v.sog_ms, 120, 55, v.is_fishing,
+      );
+      if (cpa.range_m < minRealAisRange) minRealAisRange = cpa.range_m;
+      const kind3d = v.is_fishing ? 'wooden_fishing' : (v.ship_type >= 60 && v.ship_type < 90) ? 'cargo' : 'workboat';
+      mappedTargets.push({
+        id: `real_ais_${v.mmsi}`, mmsi: v.mmsi, name: v.name, kind: kind3d,
+        north_m: v.north_m, east_m: v.east_m, heading_rad: v.heading_deg * DEG2RAD, speed_ms: v.sog_ms,
+        length_m: Math.max(10, Math.min(170, v.length_m)), beam_m: Math.max(3.5, Math.min(26, v.beam_m)), ais_active: true,
+        source: 'real_ais', real_ais: true, ais_age_s: v.age_s, is_dr: v.is_dr, ship_type: v.ship_type,
+        cpa_m: cpa.cpa_m, tcpa_s: cpa.tcpa_s, range_m: cpa.range_m, risk_level: cpa.risk_level, trail: [],
+      } as any);
+    }
+    const realAisInView = allRealAis.filter((v) => Math.abs(v.north_m) <= this.aisBboxRadiusKm * 1000 && Math.abs(v.east_m) <= this.aisBboxRadiusKm * 1000);
+    const aisStatus = this.aisPoller.status(
+      this.aisProvider, this.effectiveAisKey(), this.aisBboxRadiusKm,
+      realAisInView.length, realAisInView.filter((v) => v.is_dr).length, nowMs,
+    );
+    const evidenceZh = `${this.sim.landGuardActive ? '[防搁浅护栏介入] ' : ''}Rust WASM 在环（冠军基因）· ${lastResp.l4_state} · 指令航向 ${desHdgDeg.toFixed(1)}° / 航速 ${(lastResp.desired_speed_ms ?? 0).toFixed(2)} m/s · 规划最小净距 ${(lastResp.plan_min_d ?? 999).toFixed(0)} m`;
     const minR = this.sim.minRange === Infinity ? 999 : this.sim.minRange;
     const pc = sc.pass_criteria;
     if (lastResp.rule) this.sim.rules.add(lastResp.rule);
@@ -375,6 +453,7 @@ export class Live3D {
       chart: {
         origin: sc.origin, obs, simState: state, decision: chartDecision, targets: chartTargets,
         est_trail: this.sim.estTrail, depth_m: obs.depth_m ?? null,
+        real_ais: realAisInView.map((v) => ({ ...v })), fused_tracks: fusedTracks,
       },
       snapshot: {
         schema_version: '1.0',
@@ -406,6 +485,7 @@ export class Live3D {
         },
         env: sc.env, own_trail: ownTrail.slice(-360), waypoints: sc.waypoints,
         no_go_zones: sc.no_go_zones, targets: mappedTargets,
+        chart_info: sc.chart_meta ? { ...sc.chart_meta, mode: 'open_seamap', land_guard_active: !!this.sim.landGuardActive } : null,
       },
       rust: lastResp,
       meta: {
@@ -433,17 +513,37 @@ export class Live3D {
         live: {
           min_range_m: Number(minR.toFixed(1)), max_xte_m: Number(this.sim.maxXte.toFixed(1)),
           collisions: this.sim.collisions, fence_breaches: this.sim.fenceBreaches,
+          groundings: this.sim.groundings, land_guard_count: this.landGuardCount, land_guard_active: !!this.sim.landGuardActive,
         },
+        chart_mode: this.chartMode && this.mode === 'chart',
+        chart_area_id: this.chartAreaId,
+        chart_areas: CURATED_CHARTS.map((b) => ({ id: b.id, name: b.name, description: b.description, center: b.center })),
+        ais_live: { ...aisStatus, min_real_ais_range_m: minRealAisRange === Infinity ? null : Number(minRealAisRange.toFixed(1)) },
       },
       catalog: scenarioCatalog,
       live_results: this.resultsLog.slice(0, 15),
     };
   }
 
+  private frameSeq = 0;
+  private lastGeoKey = '';
+  private fullGeoTicksLeft = 5;
   private broadcastFrame(): void {
     if (this.clients.size === 0 || !this.sim || !this.sim.obs) return;
     const activeFaults = getActiveFaults(this.activeCombinedFaults(), this.sim.state.sim_time_s).map((f: any) => f.type);
-    this.broadcast({ type: 'frame', ...this.buildSnapshot(activeFaults) });
+    const frame = this.buildSnapshot(activeFaults) as any;
+    this.frameSeq++;
+    const gk = `${this.spec?.id}:${this.spec?.no_go_zones?.length ?? 0}:${this.chartAreaId}:${this.mode}`;
+    if (gk !== this.lastGeoKey) { this.lastGeoKey = gk; this.fullGeoTicksLeft = 5; }
+    if (this.fullGeoTicksLeft > 0 || this.frameSeq % 10 === 1) {
+      this.fullGeoTicksLeft = Math.max(0, this.fullGeoTicksLeft - 1);
+      this.broadcast({ type: 'frame', ...frame });
+      return;
+    }
+    // Static chart geometry (30-55KB) sent at 1Hz instead of 10Hz; clients retain previous copy.
+    const slimChartInfo = frame.snapshot?.chart_info ? { ...frame.snapshot.chart_info, seamarks: undefined } : frame.snapshot?.chart_info;
+    const slimSnap = { ...frame.snapshot, no_go_zones: undefined, chart_info: slimChartInfo };
+    this.broadcast({ type: 'frame', ...frame, snapshot: slimSnap });
   }
 
   private broadcast(obj: any): void {
@@ -512,9 +612,33 @@ export class Live3D {
     }
   }
 
+  private effectiveAisKey(): string {
+    return (typeof this.env?.AIS_API_KEY === 'string' && this.env.AIS_API_KEY) || this.aisApiKey || '';
+  }
+
+  private ensureAisPolling(force = false): void {
+    if (this.aisProvider === 'off' || !this.effectiveAisKey() || this.aisPollInFlight) return;
+    if (!force && Date.now() - this.aisPollTimerRealMs < 8000) return;
+    this.aisPollTimerRealMs = Date.now();
+    this.aisPollInFlight = true;
+    const sc = this.spec;
+    const centerLat = sc?.origin.lat_deg ?? 29.79;
+    const centerLon = sc?.origin.lon_deg ?? 122.20;
+    this.aisPoller.pollIfDue({
+      provider: this.aisProvider, apiKey: this.effectiveAisKey(),
+      centerLat, centerLon, radiusKm: this.aisBboxRadiusKm, force,
+    }).then((changed) => {
+      if (changed) {
+        void this.ctx.storage.put('live3dAisCache', this.aisPoller.exportForStorage()).catch(() => {});
+        this.broadcastFrame();
+      }
+    }).catch(() => {}).finally(() => { this.aisPollInFlight = false; });
+  }
+
   private async tick(): Promise<void> {
     if (!this.sim) return;
     const now = Date.now();
+    this.ensureAisPolling(false);
     const dtReal = Math.min(0.25, Math.max(0, (now - this.sim.lastRealMs) / 1000));
     this.sim.lastRealMs = now;
 
@@ -578,20 +702,78 @@ export class Live3D {
             },
             observations,
           };
+          const realAisNearby = this.aisPoller.getSnapshot(this.spec!.origin.lat_deg, this.spec!.origin.lon_deg, this.aisBboxRadiusKm)
+            .filter((v) => Math.hypot(v.north_m - this.sim!.state.north_m, v.east_m - this.sim!.state.east_m) < 8000)
+            .slice(0, 45);
           if (this.sim.percGen) {
             const pp = this.sim.percGen.sample(this.sim.state, this.sim.targets, this.spec, obs, 0.1, br);
-            if (this.sim.percMode === 'nmea') stepReq.io_lines = pp.ioLines;
-            else stepReq.raw_plots = pp.rawPlots;
+            if (this.sim.percMode === 'nmea') {
+              const lines = pp.ioLines.slice();
+              for (const v of realAisNearby) {
+                const enc = br.request({ type: 'encode_ais_vdm', mmsi: v.mmsi, lat: v.disp_lat, lon: v.disp_lon, sog_ms: v.sog_ms, cog_deg: v.cog_deg, heading_deg: v.heading_deg, nav_status: v.nav_status });
+                if (enc?.vdm) lines.push(enc.vdm);
+                if (enc?.n2k && this.sim.stepIdx % 10 === 0) lines.push(enc.n2k);
+              }
+              stepReq.io_lines = lines;
+            } else {
+              const realAisPlots = realAisNearby.map((v) => ({
+                kind: 'ais', mmsi: v.mmsi, lat: v.disp_lat, lon: v.disp_lon,
+                sog_ms: v.sog_ms, cog_deg: v.cog_deg, heading_deg: v.heading_deg,
+                is_fishing: v.is_fishing, confidence: 0.97,
+              }));
+              stepReq.raw_plots = pp.rawPlots.concat(realAisPlots);
+            }
+          } else {
+            for (const v of realAisNearby) {
+              (stepReq.observations as any[]).push({
+                source: 'ais', mmsi: v.mmsi, lat: v.disp_lat, lon: v.disp_lon, sog_ms: v.sog_ms,
+                cog_deg: v.cog_deg, heading_deg: v.heading_deg, is_fishing: v.is_fishing, nav_status: v.nav_status, confidence: 0.97,
+              });
+            }
           }
           const resp = br.request(stepReq);
           if (resp.ok) this.sim.lastResp = resp;
         }
 
-        const cmd = this.mockRudderHold
+        let cmd = this.mockRudderHold
           ? { rudder_cmd_rad: 20 * DEG2RAD, thrust_cmd: 0.55 }
           : this.sim.lastResp.failsafe
             ? { rudder_cmd_rad: 0, thrust_cmd: 0 }
             : { rudder_cmd_rad: (this.sim.lastResp.rudder_deg ?? 0) * DEG2RAD, thrust_cmd: Math.max(0, (this.sim.lastResp.thrust_pct ?? 50) / 100) };
+
+        // Terminal anti-grounding helm interlock (physical plant boundary): prevents crossing solid islands
+        const solidPolys: ChartObstaclePoly[] = this.sim.solidPolys || [];
+        let landGuardNow = false;
+        if (solidPolys.length && !this.mockRudderHold) {
+          const st = this.sim.state;
+          const clearAhead = (offDeg: number) => {
+            const h = st.heading_rad + offDeg * DEG2RAD;
+            const maxD = Math.min(210, Math.max(90, (st.sog_ms || 2) * 26));
+            for (let d = 12; d <= maxD; d += 12) {
+              const p = { north_m: st.north_m + Math.cos(h) * d, east_m: st.east_m + Math.sin(h) * d };
+              if (minLandClearance(p, solidPolys, true) < 15) return d - 12;
+            }
+            return maxD;
+          };
+          const c0 = clearAhead(0);
+          if (c0 < 95) {
+            landGuardNow = true;
+            const offsets = [15, -15, 30, -30, 50, -50, 75, -75, 105, -105, 140, -140, 180];
+            let bestOff = offsets[0], bestScore = -1;
+            for (const off of offsets) {
+              const c = clearAhead(off);
+              const score = c - Math.abs(off) * 0.22;
+              if (score > bestScore) { bestScore = score; bestOff = off; }
+            }
+            const curHdgDeg = ((st.heading_rad * RAD2DEG) % 360 + 360) % 360;
+            const targetHdgDeg = curHdgDeg + bestOff;
+            const rud = Math.max(-28, Math.min(28, bestOff * 1.25));
+            cmd = { rudder_cmd_rad: rud * DEG2RAD, thrust_cmd: c0 < 42 ? 0.10 : 0.28 };
+            void targetHdgDeg;
+          }
+        }
+        if (landGuardNow && !this.sim.landGuardActive) this.landGuardCount += 1;
+        this.sim.landGuardActive = landGuardNow;
         this.sim.lastCmd = cmd;
 
         if (this.sim.lastResp.failsafe) this.sim.failsafeEver = true;
@@ -602,10 +784,13 @@ export class Live3D {
           for (const t of this.sim.targets) {
             const rng = Math.hypot(t.north_m - this.sim.state.north_m, t.east_m - this.sim.state.east_m);
             if (rng < this.sim.minRange) this.sim.minRange = rng;
-            if (rng < 14) this.sim.collisions++;
+            if (rng < 14 && !this.sim.shipContacts.has(t.id)) { this.sim.collisions++; this.sim.shipContacts.add(t.id); }
+            else if (rng > 25) this.sim.shipContacts.delete(t.id);
           }
           for (const poly of this.spec!.no_go_zones) {
-            if (pointInPolygon({ north_m: this.sim.state.north_m, east_m: this.sim.state.east_m }, poly.vertices)) this.sim.fenceBreaches++;
+            const inside = pointInPolygon({ north_m: this.sim.state.north_m, east_m: this.sim.state.east_m }, poly.vertices);
+            if (inside && !this.sim.fenceContacts.has(poly.id)) { this.sim.fenceBreaches++; this.sim.fenceContacts.add(poly.id); }
+            else if (!inside) this.sim.fenceContacts.delete(poly.id);
           }
         }
         if (this.sim.stepIdx % 50 === 0) {
@@ -622,6 +807,24 @@ export class Live3D {
         }
 
         this.sim.state = stepHydrodynamics(this.sim.state, cmd, this.spec!.model, envNow, dt, undefined, actFault);
+        // Non-penetrable solid land/reef grounding resolution (hull cannot sail through islands)
+        if (this.sim.solidPolys.length) {
+          const gr = resolveSolidGrounding(this.sim.state.north_m, this.sim.state.east_m, this.sim.solidPolys, 6);
+          if (gr.grounded) {
+            this.sim.state.north_m = gr.north;
+            this.sim.state.east_m = gr.east;
+            this.sim.state.u_stw_ms *= 0.3;
+            this.sim.state.v_stw_ms *= 0.3;
+            this.sim.state.vn_sog_ms *= 0.3;
+            this.sim.state.ve_sog_ms *= 0.3;
+            this.sim.state.sog_ms = Math.hypot(this.sim.state.vn_sog_ms, this.sim.state.ve_sog_ms);
+            this.sim.state.thrust_actual *= 0.4;
+            if (!this.sim.wasGrounding) { this.sim.collisions += 1; this.sim.groundings += 1; }
+            this.sim.wasGrounding = true;
+          } else {
+            this.sim.wasGrounding = false;
+          }
+        }
         stepTargets(this.sim.targets, dt, { north_m: this.sim.state.north_m, east_m: this.sim.state.east_m });
 
         if (this.sim.state.sim_time_s >= this.spec!.duration_s) {
@@ -637,23 +840,42 @@ export class Live3D {
   private handleControl(msg: any): void {
     switch (msg.type) {
       case 'next_random':
+        if (this.mode === 'chart' || this.chartMode) {
+          if (typeof msg.chartAreaId === 'string' && getCuratedBundleById(msg.chartAreaId)) this.chartAreaId = msg.chartAreaId;
+          void this.loadChartScenario(this.chartAreaId);
+          break;
+        }
         if (typeof msg.family === 'string') this.familyFilter = msg.family;
         if (typeof msg.fault === 'string') this.faultFilter = msg.fault;
         if (typeof msg.intensity === 'number') this.intensity = Math.max(0, Math.min(1, msg.intensity));
         void this.loadNextAiScenario('manual_next');
         break;
       case 'set_live_options':
-        if (msg.mode === 'ai_random' || msg.mode === 'usv30') {
+        if (msg.mode === 'chart' || msg.mode === 'ai_random' || msg.mode === 'usv30') {
           this.mode = msg.mode;
+          this.chartMode = msg.mode === 'chart';
+          if (typeof msg.chartAreaId === 'string' && getCuratedBundleById(msg.chartAreaId)) this.chartAreaId = msg.chartAreaId;
           if (msg.mode === 'ai_random') this.autoCycle = true;
           void this.persistControl();
+          if (msg.mode === 'chart' && (msg.immediate !== false || this.spec?.family !== 'open_seamap_chart' || (this.chartAreaId && this.spec?.chart_meta?.area_id !== this.chartAreaId))) {
+            void this.loadChartScenario(this.chartAreaId);
+            break;
+          }
           if (msg.mode === 'ai_random' && msg.immediate) void this.loadNextAiScenario('mode_switch');
+        }
+        if (typeof msg.chartAreaId === 'string' && getCuratedBundleById(msg.chartAreaId) && msg.chartAreaId !== this.chartAreaId) {
+          this.chartAreaId = msg.chartAreaId;
+          if (this.mode === 'chart' || msg.immediateChart) { void this.loadChartScenario(this.chartAreaId); break; }
         }
         if (typeof msg.family === 'string') this.familyFilter = msg.family;
         if (typeof msg.fault === 'string') this.faultFilter = msg.fault;
         if (typeof msg.intensity === 'number') this.intensity = Math.max(0, Math.min(1, msg.intensity));
         if (typeof msg.useLatestChampion === 'boolean') this.useLatestChampion = msg.useLatestChampion;
         if (typeof msg.autoCycle === 'boolean') this.autoCycle = msg.autoCycle;
+        if (msg.aisProvider === 'pelyr' || msg.aisProvider === 'off') {
+          this.aisProvider = msg.aisProvider;
+          if (this.aisProvider === 'pelyr') this.ensureAisPolling(true);
+        }
         let percChanged = false;
         if (msg.perceptionMode === 'off' || msg.perceptionMode === 'raw_plots' || msg.perceptionMode === 'nmea') {
           if (msg.perceptionMode !== this.perceptionMode) { this.perceptionMode = msg.perceptionMode; percChanged = true; }
@@ -662,6 +884,16 @@ export class Live3D {
         if (percChanged && this.spec) { void this.loadScenario(this.spec, false); break; }
         this.broadcastFrame();
         break;
+      case 'set_ais_config': {
+        if (msg.provider === 'pelyr' || msg.provider === 'off') this.aisProvider = msg.provider;
+        if (msg.clearKey === true) { this.aisApiKey = ''; }
+        else if (typeof msg.apiKey === 'string' && msg.apiKey.trim()) this.aisApiKey = msg.apiKey.trim();
+        if (Number.isFinite(Number(msg.bboxRadiusKm))) this.aisBboxRadiusKm = Math.max(3, Math.min(25, Number(msg.bboxRadiusKm)));
+        void this.persistControl();
+        this.ensureAisPolling(true);
+        this.broadcastFrame();
+        break;
+      }
       case 'apply_latest_champion':
         // Reload current scenario from t=0 with the latest promoted champion gene
         if (this.spec) void this.loadScenario(this.spec, false);
@@ -742,6 +974,24 @@ export class Live3D {
         await this.loadNextAiScenario('api_random');
       }
       return Response.json({ ok: true, scenario_id: this.spec?.id });
+    }
+    if (url.pathname === '/ais-config' && req.method === 'POST') {
+      await this.boot();
+      const body: any = await req.json().catch(() => ({}));
+      if (body.provider === 'pelyr' || body.provider === 'off') this.aisProvider = body.provider;
+      if (body.clearKey === true) this.aisApiKey = '';
+      else if (typeof body.apiKey === 'string' && body.apiKey.trim()) this.aisApiKey = body.apiKey.trim();
+      if (Number.isFinite(Number(body.bboxRadiusKm))) this.aisBboxRadiusKm = Math.max(3, Math.min(25, Number(body.bboxRadiusKm)));
+      await this.persistControl();
+      this.ensureAisPolling(true);
+      return Response.json({ ok: true, configured: this.effectiveAisKey().length > 0, provider: this.aisProvider, bbox_radius_km: this.aisBboxRadiusKm });
+    }
+    if (url.pathname === '/load-chart' && req.method === 'POST') {
+      await this.boot();
+      const body: any = await req.json().catch(() => ({}));
+      if (typeof body.area_id === 'string') this.chartAreaId = body.area_id;
+      await this.loadChartScenario(this.chartAreaId);
+      return Response.json({ ok: true, scenario_id: this.spec?.id, scenario_name: this.spec?.name, chart_mode: this.mode === 'chart' });
     }
     if (url.pathname === '/status') {
       await this.boot();

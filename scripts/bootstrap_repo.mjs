@@ -23,7 +23,7 @@ function ghJson(method, endpoint, body) {
 function walk(dir, prefix = '') {
   const out = [];
   for (const name of fs.readdirSync(dir).sort()) {
-    if (['.git', '.wrangler', 'node_modules', 'target', 'dist_test', 'dist-supervisor', 'artifacts'].includes(name)) continue;
+    if (['.git', '.wrangler', 'node_modules', 'target', 'dist_test', 'dist-supervisor', 'artifacts', 'reports'].includes(name)) continue;
     const full = path.join(dir, name);
     const rel = prefix ? `${prefix}/${name}` : name;
     if (fs.statSync(full).isDirectory()) out.push(...walk(full, rel));
