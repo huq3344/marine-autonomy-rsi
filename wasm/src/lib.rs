@@ -767,10 +767,176 @@ fn observations_json_array(req: &Json) -> String {
   }
 }
 
+
+// --- Route-corridor no_go compaction (bridge-only; upstream files untouched) ---
+// Real chart polygons can contain tens of thousands of coastline vertices. Passing raw polygons into
+// upstream LabBrain causes O(candidates * horizon * poly_edges) cost (~50 ms per step call), which starves
+// the Durable Object event loop. We filter to polygons near the voyage corridor and simplify closed rings
+// (Douglas-Peucker + vertex cap). Exact unmodified polygons are still used by Live3D JS land-guard/grounding.
+fn seg_dist_ned(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+  let vx = bx - ax; let vy = by - ay;
+  let l2 = vx * vx + vy * vy;
+  if l2 < 1e-9 { return ((px - ax).powi(2) + (py - ay).powi(2)).sqrt(); }
+  let t = (((px - ax) * vx + (py - ay) * vy) / l2).clamp(0.0, 1.0);
+  let qx = ax + t * vx; let qy = ay + t * vy;
+  ((px - qx).powi(2) + (py - qy).powi(2)).sqrt()
+}
+
+fn dp_arc(pts: &[(f64, f64)], eps: f64) -> Vec<(f64, f64)> {
+  let n = pts.len();
+  if n <= 2 { return pts.to_vec(); }
+  let mut keep = vec![false; n];
+  keep[0] = true; keep[n - 1] = true;
+  let mut stack = vec![(0usize, n - 1)];
+  while let Some((i0, i1)) = stack.pop() {
+    if i1 <= i0 + 1 { continue; }
+    let (ax, ay) = pts[i0]; let (bx, by) = pts[i1];
+    let vx = bx - ax; let vy = by - ay;
+    let l = (vx * vx + vy * vy).sqrt();
+    let mut max_d = -1.0; let mut idx = i0;
+    for i in (i0 + 1)..i1 {
+      let d = if l < 1e-9 {
+        ((pts[i].0 - ax).powi(2) + (pts[i].1 - ay).powi(2)).sqrt()
+      } else {
+        ((pts[i].1 - ay) * vx - (pts[i].0 - ax) * vy).abs() / l
+      };
+      if d > max_d { max_d = d; idx = i; }
+    }
+    if max_d > eps {
+      keep[idx] = true;
+      stack.push((i0, idx));
+      stack.push((idx, i1));
+    }
+  }
+  pts.iter().enumerate().filter(|(i, _)| keep[*i]).map(|(_, p)| *p).collect()
+}
+
+fn simplify_ring_ned(pts: &[(f64, f64)], eps: f64, max_verts: usize) -> Vec<(f64, f64)> {
+  if pts.len() < 3 { return pts.to_vec(); }
+  let mut ring = pts.to_vec();
+  if ring.len() > 3 {
+    let (x0, y0) = ring[0]; let (xn, yn) = *ring.last().unwrap();
+    if ((xn - x0).powi(2) + (yn - y0).powi(2)).sqrt() < 1.0 { ring.pop(); }
+  }
+  let n = ring.len();
+  if n <= max_verts {
+    // Still apply gentle DP to drop near-collinear coastline samples
+    if n >= 6 {
+      let mut k_far = n / 2; let mut best = -1.0;
+      for i in 1..n {
+        let d = (ring[i].0 - ring[0].0).powi(2) + (ring[i].1 - ring[0].1).powi(2);
+        if d > best { best = d; k_far = i; }
+      }
+      let mut a1 = ring[0..=k_far].to_vec();
+      let mut a2: Vec<(f64, f64)> = ring[k_far..].to_vec();
+      a2.push(ring[0]);
+      a1 = dp_arc(&a1, eps);
+      let mut out = a1;
+      let s2b = dp_arc(&a2, eps);
+      for &p in s2b.iter().skip(1).take(s2b.len().saturating_sub(2)) { out.push(p); }
+      if out.len() >= 3 { ring = out; }
+    }
+  }
+  if ring.len() > max_verts {
+    let mut out = Vec::with_capacity(max_verts);
+    for i in 0..max_verts {
+      let idx = i * ring.len() / max_verts;
+      out.push(ring[idx]);
+    }
+    return out;
+  }
+  ring
+}
+
+fn compact_no_go_input(req: &Json) -> Option<String> {
+  let polys_arr = req.get("no_go")?.as_arr()?;
+  if polys_arr.is_empty() { return Some("[]".to_string()); }
+  let origin = match req.get("origin").and_then(|o| o.as_arr()).and_then(|a| if a.len() >= 2 { Some(GeoPoint { lat: a[0].as_f64()?, lon: a[1].as_f64()? }) } else { None }) {
+    Some(o) => o,
+    None => return None,
+  };
+  let wps: Vec<GeoPoint> = req.get("waypoints").and_then(|w| w.as_arr()).map(|arr| {
+    arr.iter().filter_map(|p| {
+      let a = p.as_arr()?; if a.len() < 2 { return None; }
+      Some(GeoPoint { lat: a[0].as_f64()?, lon: a[1].as_f64()? })
+    }).collect()
+  }).unwrap_or_default();
+  let mut route_ned: Vec<(f64, f64)> = wps.iter().map(|w| { let v = to_local_ned(origin, *w); (v.x, v.y) }).collect();
+  if route_ned.is_empty() { route_ned.push((0.0, 0.0)); }
+  let mut route_segs: Vec<((f64, f64), (f64, f64))> = Vec::new();
+  for i in 0..route_ned.len().saturating_sub(1) { route_segs.push((route_ned[i], route_ned[i + 1])); }
+  if route_segs.is_empty() { route_segs.push((route_ned[0], (route_ned[0].0 + 1.0, route_ned[0].1))); }
+
+  let mut candidates: Vec<(f64, Vec<(f64, f64)>)> = Vec::new();
+  for p in polys_arr {
+    let verts: Vec<(f64, f64)> = match p.as_arr() {
+      Some(arr) => arr.iter().filter_map(|v| {
+        let a = v.as_arr()?; if a.len() < 2 { return None; }
+        let lat = a[0].as_f64()?; let lon = a[1].as_f64()?;
+        let ned = to_local_ned(origin, GeoPoint { lat, lon });
+        if !ned.x.is_finite() || !ned.y.is_finite() { return None; }
+        Some((ned.x, ned.y))
+      }).collect(),
+      None => continue,
+    };
+    if verts.len() < 3 { continue; }
+    // min distance from polygon vertices to route segments (also sample polygon centroid)
+    let cx = verts.iter().map(|v| v.0).sum::<f64>() / verts.len() as f64;
+    let cy = verts.iter().map(|v| v.1).sum::<f64>() / verts.len() as f64;
+    let mut min_d = f64::INFINITY;
+    for &(ax, ay) in route_ned.iter().chain(std::iter::once(&(cx, cy))) {
+      for &((sx, sy), (ex, ey)) in &route_segs {
+        let d = seg_dist_ned(ax, ay, sx, sy, ex, ey);
+        if d < min_d { min_d = d; }
+      }
+    }
+    if min_d > 1300.0 { continue; }
+    candidates.push((min_d, verts));
+  }
+  candidates.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+  candidates.truncate(18);
+  if candidates.is_empty() { return Some("[]".to_string()); }
+
+  let mut out_str = String::from("[");
+  let mut first_poly = true;
+  let mut total_verts = 0usize;
+  for (_, verts) in &candidates {
+    let simp = simplify_ring_ned(verts, 24.0, 10);
+    if simp.len() < 3 { continue; }
+    if total_verts + simp.len() > 180 { break; }
+    if !first_poly { out_str.push(','); }
+    first_poly = false;
+    out_str.push('[');
+    for (i, &(nx, ny)) in simp.iter().enumerate() {
+      if i > 0 { out_str.push(','); }
+      let d = (nx * nx + ny * ny).sqrt();
+      let brg = norm_deg(nx.atan2(ny).to_degrees());
+      let g = dead_reckon(origin, brg, d);
+      out_str.push_str(&format!("[{:.7},{:.7}]", g.lat, g.lon));
+      total_verts += 1;
+    }
+    out_str.push(']');
+  }
+  out_str.push(']');
+  Some(out_str)
+}
+
 fn append_json_fields(input: &str, extra: &str) -> String {
   if let Some(idx) = input.rfind('}') {
     format!("{},{}{}", &input[..idx], extra, &input[idx..])
   } else { input.to_string() }
+}
+
+fn enforce_voyage_wp_capture(req: &Json) {
+  let cap_m = req.num_or("voyage_wp_capture_m", 0.0);
+  if cap_m <= 0.0 { return; }
+  let b = &mut pb().shield_brain.brain;
+  if b.wp_index + 1 < b.waypoints.len() {
+    let wp = b.waypoints[b.wp_index];
+    if distance_m(b.est_pos, wp) <= cap_m {
+      b.wp_index += 1;
+    }
+  }
 }
 
 fn step_policy(req: &Json, input: &str) -> String {
@@ -805,6 +971,7 @@ fn step_policy(req: &Json, input: &str) -> String {
         Ok(j) => pb().shield_brain.step_shielded_json(&j),
         Err(_) => "{\"ok\":false,\"error\":\"policy aug parse failed\"}".into(),
       };
+      enforce_voyage_wp_capture(req);
       if let Ok(v) = parse_json(&out) {
         let b_hdg = v.num_or("baseline_desired_heading_deg", heading_deg);
         let b_spd = v.num_or("baseline_desired_speed_ms", sog_ms);
@@ -831,6 +998,7 @@ fn step_policy(req: &Json, input: &str) -> String {
   }
 
   let base_s = pb().shield_brain.brain.step_json(req);
+  enforce_voyage_wp_capture(req);
   let base = parse_json(&base_s).unwrap_or(Json::Null);
   pb().last_base_hdg = base.num_or("desired_heading_deg", heading_deg);
   pb().last_base_spd = base.num_or("desired_speed_ms", sog_ms);
@@ -978,11 +1146,20 @@ fn dispatch_line(input: &str) -> String {
   let msg_type = req.as_ref().map(|r| r.str_or("type", "step")).unwrap_or("step");
   match msg_type {
     "reset" => {
-      match &req {
+      let compact_ng = req.as_ref().and_then(|r| compact_no_go_input(r));
+      let cur_input = match &compact_ng {
+        Some(ngj) => append_json_fields(input, &format!("\"no_go\":{}", ngj)),
+        None => input.to_string(),
+      };
+      let cur_req = match &compact_ng {
+        Some(_) => parse_json(&cur_input).ok(),
+        None => req,
+      };
+      match &cur_req {
         Some(r) => { configure_policy(r.get("policy"), r); configure_perception(r.get("perception"), r); }
         None => { configure_policy(None, &Json::Null); configure_perception(None, &Json::Null); }
       }
-      handle_message_state(state(), input)
+      handle_message_state(state(), &cur_input)
     }
     "step" => {
       let mut cur_input = input.to_string();
@@ -1026,6 +1203,26 @@ fn dispatch_line(input: &str) -> String {
         }
       }
       format!("{{\"ok\":true,\"policy_enabled\":{},\"mode\":{}}}", pb().enabled, pb().mode)
+    }
+    "set_route" => {
+      // Update active waypoints in-place without resetting vessel position (for round-trip voyage continuation).
+      let mut count = 0usize;
+      if let Some(arr) = req.as_ref().and_then(|r| r.get("waypoints")).and_then(|w| w.as_arr()) {
+        let wps: Vec<GeoPoint> = arr.iter().filter_map(|p| {
+          let a = p.as_arr()?;
+          if a.len() < 2 { return None; }
+          Some(GeoPoint { lat: a[0].as_f64()?, lon: a[1].as_f64()? })
+        }).collect();
+        if wps.len() >= 1 {
+          let b = &mut pb().shield_brain.brain;
+          b.waypoints = wps;
+          b.wp_index = 0;
+          let cr = req.as_ref().map(|r| r.num_or("cruise_speed_ms", b.cruise_speed_ms)).unwrap_or(b.cruise_speed_ms);
+          if cr > 0.5 { b.cruise_speed_ms = cr; }
+          count = pb().shield_brain.brain.waypoints.len();
+        }
+      }
+      format!("{{\"ok\":true,\"wp_count\":{},\"wp_index\":{}}}", count, pb().shield_brain.brain.wp_index)
     }
     "policy_probe" => {
       let p = pb();

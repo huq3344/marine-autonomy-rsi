@@ -13,7 +13,7 @@
  */
 import bridgeModule from './bridge.wasm';
 import { BENCHMARK_SCENARIOS, cloneTargets, stepTargets } from './usv_sim/scenarios.ts';
-import { createInitialSimState, stepHydrodynamics, DEFAULT_DT_S } from './usv_sim/physics.ts';
+import { createInitialSimState, stepHydrodynamics, DEFAULT_DT_S, DEFAULT_VESSEL_PARAMS } from './usv_sim/physics.ts';
 import { SensorSuite, extractActuatorFaults, getActiveFaults } from './usv_sim/sensors.ts';
 import { nedToWgs84, DEG2RAD, RAD2DEG, computeCpaTcpa, pointInPolygon } from './usv_sim/coords.ts';
 import { FAMILIES, generateScenario, mutateScenario, makeFault, ALL_FAULTS, RNG, type Spec } from './rsi/scenario_gen.ts';
@@ -59,6 +59,38 @@ function briefSpec(sc: any) {
     pass_criteria: sc.pass_criteria,
     env: sc.env, ownship_init: sc.ownship_init,
   };
+}
+
+function sc_origin_lat(sc: any): number { return sc.origin.lat_deg; }
+function sc_origin_lon(sc: any): number { return sc.origin.lon_deg; }
+function normDegLocal(d: number): number { return ((d % 360) + 360) % 360; }
+function angDiffDegLocal(a: number, b: number): number { return ((a - b + 540) % 360 + 360) % 360 - 180; }
+function pointSegDist2(px: number, py: number, ax: number, ay: number, bx: number, by: number): number {
+  const dx = bx - ax, dy = by - ay;
+  const l2 = dx * dx + dy * dy;
+  if (l2 < 1e-9) return (px - ax) ** 2 + (py - ay) ** 2;
+  let t = ((px - ax) * dx + (py - ay) * dy) / l2;
+  t = Math.max(0, Math.min(1, t));
+  return (px - (ax + t * dx)) ** 2 + (py - (ay + t * dy)) ** 2;
+}
+function segSegDistM(ax: number, ay: number, bx: number, by: number, cx: number, cy: number, dx: number, dy: number): number {
+  const cross = (ox: number, oy: number, px: number, py: number, qx: number, qy: number) => (px - ox) * (qy - oy) - (py - oy) * (qx - ox);
+  const d1 = cross(ax, ay, bx, by, cx, cy), d2 = cross(ax, ay, bx, by, dx, dy);
+  const d3 = cross(cx, cy, dx, dy, ax, ay), d4 = cross(cx, cy, dx, dy, bx, by);
+  if (((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0))) return 0;
+  return Math.sqrt(Math.min(
+    pointSegDist2(ax, ay, cx, cy, dx, dy), pointSegDist2(bx, by, cx, cy, dx, dy),
+    pointSegDist2(cx, cy, ax, ay, bx, by), pointSegDist2(dx, dy, ax, ay, bx, by),
+  ));
+}
+/** Capsule hull-to-hull water gap (m): centerline segment distance minus half-beams. <= 0 means hull overlap/contact. */
+export function shipHullGapM(n1: number, e1: number, hdg1: number, len1: number, beam1: number, n2: number, e2: number, hdg2: number, len2: number, beam2: number): number {
+  const hl1 = Math.max(0.05, (len1 - beam1) * 0.5);
+  const hl2 = Math.max(0.05, (len2 - beam2) * 0.5);
+  const u1n = Math.cos(hdg1), u1e = Math.sin(hdg1);
+  const u2n = Math.cos(hdg2), u2e = Math.sin(hdg2);
+  const d = segSegDistM(n1 - u1n * hl1, e1 - u1e * hl1, n1 + u1n * hl1, e1 + u1e * hl1, n2 - u2n * hl2, e2 - u2e * hl2, n2 + u2n * hl2, e2 + u2e * hl2);
+  return d - (beam1 + beam2) * 0.5;
 }
 
 export class Live3D {
@@ -270,21 +302,23 @@ export class Live3D {
     if (mySeq !== this.loadSeq) return;
     const appliedGene: Gene = this.useLatestChampion ? { ...this.championGene } : { ...(this.championGene || baseGene()) };
     const appliedConfig = fullLabConfig(appliedGene);
+    if (this.mode === 'chart' || sc.family === 'open_seamap_chart') sc.duration_s = 3600;
     const origin = { lat: sc.origin.lat_deg, lon: sc.origin.lon_deg };
+    const wgsOrigin = { lat_deg: sc.origin.lat_deg, lon_deg: sc.origin.lon_deg };
     const br = this.getBridge();
     br.request({
       type: 'reset',
       origin: [origin.lat, origin.lon],
       waypoints: sc.waypoints.map((w: any) => {
-        const g = nedToWgs84({ north_m: w.north_m, east_m: w.east_m }, origin);
+        const g = nedToWgs84({ north_m: w.north_m, east_m: w.east_m }, wgsOrigin);
         return [g.lat_deg, g.lon_deg];
       }),
       no_go: sc.no_go_zones.map((p: any) => p.vertices.map((v: any) => {
-        const g = nedToWgs84({ north_m: v.north_m, east_m: v.east_m }, origin);
+        const g = nedToWgs84({ north_m: v.north_m, east_m: v.east_m }, wgsOrigin);
         return [g.lat_deg, g.lon_deg];
       })),
       cruise_speed_ms: sc.target_speed_ms,
-      config: appliedConfig,
+      config: { ...appliedConfig, wp_capture_m: 50, wp_pass_margin_m: 35, loiter_enter_m: 60, final_direct_bearing_m: 110 },
       policy: policyBlockFromGene(appliedGene),
       ...(this.perceptionMode !== 'off'
         ? { perception: { mode: this.perceptionMode, gate_m: DEFAULT_PERCEPTION.gate_m, max_age_ms: DEFAULT_PERCEPTION.max_age_ms, vel_window_ms: DEFAULT_PERCEPTION.vel_window_ms } }
@@ -321,6 +355,11 @@ export class Live3D {
       minRange: Infinity, maxXte: 0, collisions: 0, fenceBreaches: 0, groundings: 0,
       solidPolys: sc.no_go_zones.map((z: any) => ({ vertices: z.vertices, solid: z.solid !== false })) as ChartObstaclePoly[],
       shipContacts: new Set<string>(), fenceContacts: new Set<string>(), wasGrounding: false, landGuardActive: false,
+      activeWaypoints: sc.waypoints.map((w: any) => ({ north_m: w.north_m, east_m: w.east_m })),
+      routeStartNed: { north_m: sc.ownship_init.north_m, east_m: sc.ownship_init.east_m },
+      voyageLeg: 1, legStartedAtMs: Date.now(), collisionSet: new Set<string>(),
+      collisionEventSeq: 0, alarmEventSeq: 0, lastCollisionName: '', hullTouchIds: [] as string[],
+      minHullGap: Infinity, hullGapNow: Infinity, groundedNow: false, fenceInsideNames: [] as string[],
       rules: new Set<string>(), failsafeEver: false,
       stepIdx: 0, completed: false, resultSent: false, completedAtMs: 0, owedSim: 0, lastRealMs: Date.now(),
     };
@@ -356,6 +395,7 @@ export class Live3D {
     const desHdgDeg = lastResp.desired_heading_deg ?? (state.heading_rad * RAD2DEG);
     const desired_heading_rad = (((desHdgDeg % 360) + 360) % 360) * DEG2RAD;
 
+    const ownL = DEFAULT_VESSEL_PARAMS.length_m, ownB = DEFAULT_VESSEL_PARAMS.beam_m;
     const mappedTargets = targets.map((t: any, idx: number) => {
       const cpa = computeCpaTcpa(
         { north_m: state.north_m, east_m: state.east_m }, state.heading_rad, state.sog_ms, state.cog_rad,
@@ -363,12 +403,16 @@ export class Live3D {
       );
       const obsTrack = obs.ais_tracks.find((o: any) => o.id === t.id);
       const kind = t.kind ?? (t.behavior === 'anchored' ? 'anchored' : t.length_m >= 26 ? 'cargo' : idx % 2 === 1 ? 'workboat' : 'small');
+      const hullGap = shipHullGapM(state.north_m, state.east_m, state.heading_rad, ownL, ownB, t.north_m, t.east_m, t.heading_rad, t.length_m || 30, t.beam_m || 8);
+      let riskLvl = cpa.risk_level;
+      if (hullGap <= 1.5 || (cpa.range_m < 70 && cpa.tcpa_s > -15) || (cpa.cpa_m <= 55 && cpa.tcpa_s >= 0 && cpa.tcpa_s < 180)) riskLvl = 'danger';
+      else if (riskLvl !== 'danger' && (cpa.cpa_m <= 120 || cpa.range_m < 130) && cpa.tcpa_s >= -10 && cpa.tcpa_s < 240) riskLvl = 'caution';
       return {
         id: t.id, mmsi: obsTrack?.mmsi ?? t.mmsi, name: t.name, kind,
         north_m: t.north_m, east_m: t.east_m, heading_rad: t.heading_rad, speed_ms: t.speed_ms,
         length_m: t.length_m, beam_m: t.beam_m, ais_active: t.ais_active,
         mmsi_jumped: obsTrack?.mmsi_jumped, source: obsTrack?.source ?? 'ais',
-        cpa_m: cpa.cpa_m, tcpa_s: cpa.tcpa_s, range_m: cpa.range_m, risk_level: cpa.risk_level,
+        cpa_m: cpa.cpa_m, tcpa_s: cpa.tcpa_s, range_m: cpa.range_m, risk_level: riskLvl, hull_gap_m: Number(hullGap.toFixed(1)),
         trail: tgtTrails.get(t.id) ?? [],
         ais_msg_type: obsTrack?.ais_msg_type, ais_nav_status: obsTrack?.ais_nav_status ?? t.nav_status,
         radar_rcs: obsTrack?.radar_rcs ?? t.radar_rcs, radar_echo_strength: obsTrack?.radar_echo_strength,
@@ -400,12 +444,15 @@ export class Live3D {
       );
       if (cpa.range_m < minRealAisRange) minRealAisRange = cpa.range_m;
       const kind3d = v.is_fishing ? 'wooden_fishing' : (v.ship_type >= 60 && v.ship_type < 90) ? 'cargo' : 'workboat';
+      const rHullGap = shipHullGapM(state.north_m, state.east_m, state.heading_rad, ownL, ownB, v.north_m, v.east_m, v.heading_deg * DEG2RAD, Math.max(10, v.length_m), Math.max(3.5, v.beam_m));
+      let rRisk = cpa.risk_level;
+      if (rHullGap <= 1.5 || (cpa.range_m < 70 && cpa.tcpa_s > -15)) rRisk = 'danger';
       mappedTargets.push({
         id: `real_ais_${v.mmsi}`, mmsi: v.mmsi, name: v.name, kind: kind3d,
         north_m: v.north_m, east_m: v.east_m, heading_rad: v.heading_deg * DEG2RAD, speed_ms: v.sog_ms,
         length_m: Math.max(10, Math.min(170, v.length_m)), beam_m: Math.max(3.5, Math.min(26, v.beam_m)), ais_active: true,
         source: 'real_ais', real_ais: true, ais_age_s: v.age_s, is_dr: v.is_dr, ship_type: v.ship_type,
-        cpa_m: cpa.cpa_m, tcpa_s: cpa.tcpa_s, range_m: cpa.range_m, risk_level: cpa.risk_level, trail: [],
+        cpa_m: cpa.cpa_m, tcpa_s: cpa.tcpa_s, range_m: cpa.range_m, risk_level: rRisk, hull_gap_m: Number(rHullGap.toFixed(1)), trail: [],
       } as any);
     }
     const realAisInView = allRealAis.filter((v) => Math.abs(v.north_m) <= this.aisBboxRadiusKm * 1000 && Math.abs(v.east_m) <= this.aisBboxRadiusKm * 1000);
@@ -413,7 +460,26 @@ export class Live3D {
       this.aisProvider, this.effectiveAisKey(), this.aisBboxRadiusKm,
       realAisInView.length, realAisInView.filter((v) => v.is_dr).length, nowMs,
     );
-    const evidenceZh = `${this.sim.landGuardActive ? '[防搁浅护栏介入] ' : ''}Rust WASM 在环（冠军基因）· ${lastResp.l4_state} · 指令航向 ${desHdgDeg.toFixed(1)}° / 航速 ${(lastResp.desired_speed_ms ?? 0).toFixed(2)} m/s · 规划最小净距 ${(lastResp.plan_min_d ?? 999).toFixed(0)} m`;
+    const activeWps: any[] = this.sim.activeWaypoints ?? sc.waypoints;
+    const wpIndexNow = Math.min(Number(lastResp.wp_index ?? 0), Math.max(0, activeWps.length - 1));
+    const curWp = activeWps[wpIndexNow] ?? { north_m: state.north_m, east_m: state.east_m };
+    const wpDistM = Math.hypot(curWp.north_m - state.north_m, curWp.east_m - state.east_m);
+    const wpBearingDeg = normDegLocal(Math.atan2(curWp.east_m - state.east_m, curWp.north_m - state.north_m) * RAD2DEG);
+    const dangerTargets = mappedTargets.filter((t: any) => !t.is_ghost && t.risk_level === 'danger').sort((a: any, b: any) => a.range_m - b.range_m);
+    const collisionNow = (this.sim.hullTouchIds?.length ?? 0) > 0;
+    const alarms: Array<{ level: string; kind: string; text: string }> = [];
+    if (collisionNow) {
+      const names = mappedTargets.filter((t: any) => (this.sim.hullTouchIds || []).includes(t.id)).slice(0, 2).map((t: any) => t.name || t.id).join('、');
+      alarms.push({ level: 'critical', kind: 'collision', text: `碰撞警报：本船正与 ${names || this.sim.lastCollisionName || '目标船'} 发生船体碰撞！（累计碰撞 ${this.sim.collisions} 次）` });
+    }
+    if (this.sim.groundedNow) alarms.push({ level: 'critical', kind: 'grounding', text: `触礁/搁浅警报：船体接触岛屿岸线！（累计搁浅 ${this.sim.groundings} 次）` });
+    if ((this.sim.fenceInsideNames?.length ?? 0) > 0) alarms.push({ level: 'warning', kind: 'fence', text: `禁航区越界告警：本船进入 ${this.sim.fenceInsideNames.slice(0, 2).join('、')}` });
+    if (dangerTargets.length > 0) {
+      const top = dangerTargets.slice(0, 3).map((t: any) => `${t.name || t.id}（实距 ${t.range_m.toFixed(0)}m / CPA ${t.cpa_m.toFixed(0)}m / TCPA ${Math.max(0, t.tcpa_s).toFixed(0)}s）`).join('；');
+      alarms.push({ level: 'warning', kind: 'cpa', text: `碰撞危险预警：${top}` });
+    }
+    if (this.sim.landGuardActive) alarms.push({ level: 'info', kind: 'guard', text: `防搁浅护栏介入中：正转向深水安全水域` });
+    const evidenceZh = `${this.sim.landGuardActive ? '[防搁浅护栏介入] ' : ''}航次 ${this.sim.voyageLeg} · 目标 WP ${wpIndexNow + 1}/${activeWps.length}（距 ${wpDistM.toFixed(0)}m）· 指令航向 ${desHdgDeg.toFixed(1)}° / 航速 ${(lastResp.desired_speed_ms ?? 0).toFixed(2)} m/s · 规划最小净距 ${(lastResp.plan_min_d ?? 999).toFixed(0)} m`;
     const minR = this.sim.minRange === Infinity ? 999 : this.sim.minRange;
     const pc = sc.pass_criteria;
     if (lastResp.rule) this.sim.rules.add(lastResp.rule);
@@ -423,7 +489,11 @@ export class Live3D {
     const estNed = this.rustEstNed();
     const realTargets = mappedTargets.filter((t: any) => !t.is_ghost);
     const closestT = realTargets.reduce((best: any, t: any) => (!best || (t.cpa_m < best.cpa_m && t.tcpa_s > 0)) ? t : best, null as any);
-    const chartTargets = this.sim.targets.map((t: any) => ({ ...t, trail: tgtTrails.get(t.id) ?? [] }));
+    const mtById = new Map<string, any>(mappedTargets.map((m: any) => [m.id, m]));
+    const chartTargets = this.sim.targets.map((t: any) => {
+      const mt = mtById.get(t.id);
+      return { ...t, cpa_m: mt?.cpa_m, tcpa_s: mt?.tcpa_s, range_m: mt?.range_m, risk_level: mt?.risk_level ?? 'safe', hull_gap_m: mt?.hull_gap_m, trail: tgtTrails.get(t.id) ?? [] };
+    });
     const chartDecision = {
       mode: lastResp.failsafe ? 'FAILSAFE_HOLD' : (lastResp.gnss_spoofed || !obs.gnss_valid) ? 'DEAD_RECKONING' : (lastResp.risk === 'CRITICAL' || lastResp.risk === 'WARNING') ? 'COLREGS_AVOID' : 'AUTO_WP',
       desired_heading_rad,
@@ -486,7 +556,7 @@ export class Live3D {
           compass_heading_rad: obs.compass_heading_rad, radar_valid: obs.radar_valid,
           ais_valid: !activeFaults.includes('ais_silence'), link_ok: obs.link_ok, active_faults: activeFaults,
         },
-        env: sc.env, own_trail: ownTrail.slice(-360), waypoints: sc.waypoints,
+        env: sc.env, own_trail: ownTrail.slice(-360), waypoints: activeWps,
         no_go_zones: sc.no_go_zones, targets: mappedTargets,
         chart_info: sc.chart_meta ? { ...sc.chart_meta, mode: 'open_seamap', land_guard_active: !!this.sim.landGuardActive } : null,
       },
@@ -517,6 +587,18 @@ export class Live3D {
           min_range_m: Number(minR.toFixed(1)), max_xte_m: Number(this.sim.maxXte.toFixed(1)),
           collisions: this.sim.collisions, fence_breaches: this.sim.fenceBreaches,
           groundings: this.sim.groundings, land_guard_count: this.landGuardCount, land_guard_active: !!this.sim.landGuardActive,
+          collision_now: collisionNow, collision_event_seq: this.sim.collisionEventSeq ?? 0, alarm_event_seq: this.sim.alarmEventSeq ?? 0,
+          last_collision_name: this.sim.lastCollisionName ?? '',
+          min_hull_gap_m: Number.isFinite(this.sim.minHullGap) ? Number(this.sim.minHullGap.toFixed(1)) : null,
+          hull_gap_now_m: Number.isFinite(this.sim.hullGapNow) ? Number(this.sim.hullGapNow.toFixed(1)) : null,
+          grounded_now: !!this.sim.groundedNow, danger_count: dangerTargets.length, alarms,
+          last_collision_age_s: this.sim.lastCollisionMs ? Math.max(0, Number(((nowMs - this.sim.lastCollisionMs) / 1000).toFixed(1))) : null,
+        },
+        voyage: {
+          leg_no: this.sim.voyageLeg ?? 1, wp_count: activeWps.length, wp_index: wpIndexNow, wp_index_raw: lastResp.wp_index ?? 0,
+          target_wp_north_m: Number(curWp.north_m.toFixed(1)), target_wp_east_m: Number(curWp.east_m.toFixed(1)),
+          target_wp_dist_m: Number(wpDistM.toFixed(1)), target_wp_bearing_deg: Number(wpBearingDeg.toFixed(1)),
+          xte_m: lastResp.xte_m ?? 0, waypoints: activeWps,
         },
         chart_mode: this.chartMode && this.mode === 'chart',
         chart_area_id: this.chartAreaId,
@@ -716,6 +798,7 @@ export class Live3D {
             dt_s: 0.1,
             link_ok: obs.link_ok,
             cruise_speed_ms: this.spec!.target_speed_ms,
+            voyage_wp_capture_m: 85,
             visibility_nm: scenarioVisibilityNm(this.spec),
             own: {
               lat: obs.gnss_lat_deg, lon: obs.gnss_lon_deg,
@@ -774,28 +857,28 @@ export class Live3D {
           const st = this.sim.state;
           const clearAhead = (offDeg: number) => {
             const h = st.heading_rad + offDeg * DEG2RAD;
-            const maxD = Math.min(210, Math.max(90, (st.sog_ms || 2) * 26));
-            for (let d = 12; d <= maxD; d += 12) {
+            const maxD = Math.min(240, Math.max(120, (st.sog_ms || 3) * 28));
+            for (let d = 10; d <= maxD; d += 10) {
               const p = { north_m: st.north_m + Math.cos(h) * d, east_m: st.east_m + Math.sin(h) * d };
-              if (minLandClearance(p, solidPolys, true) < 15) return d - 12;
+              if (minLandClearance(p, solidPolys, true) < 20) return d - 10;
             }
-            return maxD;
+            return 999; // clear to horizon (must NOT return maxD=90 < trigger threshold 95 which caused permanent rudder lock!)
           };
           const c0 = clearAhead(0);
-          if (c0 < 95) {
+          if (c0 < 70) {
             landGuardNow = true;
-            const offsets = [15, -15, 30, -30, 50, -50, 75, -75, 105, -105, 140, -140, 180];
-            let bestOff = offsets[0], bestScore = -1;
+            const desDeg = Number(this.sim.lastResp?.desired_heading_deg ?? (st.heading_rad * RAD2DEG));
+            const curDeg = normDegLocal(st.heading_rad * RAD2DEG);
+            const offsets = [0, 10, -10, 20, -20, 35, -35, 50, -50, 70, -70, 95, -95, 125, -125, 155, -155, 180];
+            let bestOff = 0, bestScore = -1e9;
             for (const off of offsets) {
               const c = clearAhead(off);
-              const score = c - Math.abs(off) * 0.22;
+              const candHdg = normDegLocal(curDeg + off);
+              const routeAlignPenalty = Math.abs(angDiffDegLocal(candHdg, desDeg));
+              const score = Math.min(c, 220) * 2 - routeAlignPenalty * 1.5 - Math.abs(off) * 0.4;
               if (score > bestScore) { bestScore = score; bestOff = off; }
             }
-            const curHdgDeg = ((st.heading_rad * RAD2DEG) % 360 + 360) % 360;
-            const targetHdgDeg = curHdgDeg + bestOff;
-            const rud = Math.max(-28, Math.min(28, bestOff * 1.25));
-            cmd = { rudder_cmd_rad: rud * DEG2RAD, thrust_cmd: c0 < 42 ? 0.10 : 0.28 };
-            void targetHdgDeg;
+            cmd = { rudder_cmd_rad: Math.max(-26, Math.min(26, bestOff)) * DEG2RAD, thrust_cmd: c0 < 32 ? 0.15 : 0.35 };
           }
         }
         if (landGuardNow && !this.sim.landGuardActive) this.landGuardCount += 1;
@@ -810,8 +893,6 @@ export class Live3D {
           for (const t of this.sim.targets) {
             const rng = Math.hypot(t.north_m - this.sim.state.north_m, t.east_m - this.sim.state.east_m);
             if (rng < this.sim.minRange) this.sim.minRange = rng;
-            if (rng < 14 && !this.sim.shipContacts.has(t.id)) { this.sim.collisions++; this.sim.shipContacts.add(t.id); }
-            else if (rng > 25) this.sim.shipContacts.delete(t.id);
           }
           for (const poly of this.spec!.no_go_zones) {
             const inside = pointInPolygon({ north_m: this.sim.state.north_m, east_m: this.sim.state.east_m }, poly.vertices);
@@ -845,13 +926,71 @@ export class Live3D {
             this.sim.state.ve_sog_ms *= 0.3;
             this.sim.state.sog_ms = Math.hypot(this.sim.state.vn_sog_ms, this.sim.state.ve_sog_ms);
             this.sim.state.thrust_actual *= 0.4;
-            if (!this.sim.wasGrounding) { this.sim.collisions += 1; this.sim.groundings += 1; }
+            if (!this.sim.wasGrounding) { this.sim.groundings += 1; this.sim.alarmEventSeq += 1; }
             this.sim.wasGrounding = true;
           } else {
             this.sim.wasGrounding = false;
           }
+          this.sim.groundedNow = !!gr.grounded;
         }
         stepTargets(this.sim.targets, dt, { north_m: this.sim.state.north_m, east_m: this.sim.state.east_m });
+
+        // 10 Hz capsule hull-to-hull collision detection (accounts for actual vessel length/beam, not fixed 14m point distance)
+        if (this.sim.stepIdx % 5 === 0) {
+          const ownL = DEFAULT_VESSEL_PARAMS.length_m, ownB = DEFAULT_VESSEL_PARAMS.beam_m;
+          const cs: Set<string> = this.sim.collisionSet;
+          let hullGapNow = Infinity;
+          const touchIds: string[] = [];
+          const checkOne = (id: string, name: string, tn: number, te: number, thdg: number, tl: number, tb: number) => {
+            const gap = shipHullGapM(this.sim.state.north_m, this.sim.state.east_m, this.sim.state.heading_rad, ownL, ownB, tn, te, thdg, tl, tb);
+            if (gap < hullGapNow) hullGapNow = gap;
+            if (gap < this.sim.minHullGap) this.sim.minHullGap = gap;
+            if (gap <= 0.8) {
+              touchIds.push(id);
+              if (!cs.has(id)) {
+                this.sim.collisions += 1;
+                this.sim.collisionEventSeq += 1;
+                this.sim.alarmEventSeq += 1;
+                this.sim.lastCollisionName = name; this.sim.lastCollisionMs = now;
+              }
+              cs.add(id);
+            } else if (gap > 6) {
+              cs.delete(id);
+            }
+          };
+          for (const t of this.sim.targets) {
+            if (Math.hypot(t.north_m - this.sim.state.north_m, t.east_m - this.sim.state.east_m) > 600) { this.sim.collisionSet.delete(t.id); continue; }
+            checkOne(t.id, t.name || t.id, t.north_m, t.east_m, t.heading_rad, t.length_m || 30, t.beam_m || 8);
+          }
+          this.sim.hullGapNow = hullGapNow;
+          this.sim.hullTouchIds = touchIds;
+
+          // 2 Hz fence & round-trip voyage continuation
+          if (this.sim.stepIdx % 50 === 0) {
+            this.sim.fenceInsideNames = (this.spec.no_go_zones || [])
+              .filter((poly: any) => pointInPolygon({ north_m: this.sim.state.north_m, east_m: this.sim.state.east_m }, poly.vertices))
+              .map((poly: any) => poly.name || poly.id);
+          }
+          const awps: any[] = this.sim.activeWaypoints || [];
+          const lastWp = awps[awps.length - 1];
+          if (lastWp && awps.length > 0) {
+            const wpi = this.sim.lastResp?.wp_index ?? 0;
+            const dLast = Math.hypot(lastWp.north_m - this.sim.state.north_m, lastWp.east_m - this.sim.state.east_m);
+            if (wpi >= awps.length - 1 && dLast < 115 && now - this.sim.legStartedAtMs > 15000) {
+              const rawNext = [...awps.slice(0, -1).reverse(), { north_m: this.sim.routeStartNed.north_m, east_m: this.sim.routeStartNed.east_m }]
+                .filter((p: any) => Math.hypot(p.north_m - this.sim.state.north_m, p.east_m - this.sim.state.east_m) > 50);
+              const nextWps = rawNext.length ? rawNext : [{ north_m: this.sim.routeStartNed.north_m, east_m: this.sim.routeStartNed.east_m }];
+              const pairs = nextWps.map((w: any) => {
+                const g = nedToWgs84({ north_m: w.north_m, east_m: w.east_m }, { lat_deg: sc_origin_lat(this.spec), lon_deg: sc_origin_lon(this.spec) });
+                return [g.lat_deg, g.lon_deg];
+              });
+              br.request({ type: 'set_route', waypoints: pairs, cruise_speed_ms: this.spec.target_speed_ms });
+              this.sim.activeWaypoints = nextWps.map((w: any) => ({ north_m: w.north_m, east_m: w.east_m }));
+              this.sim.voyageLeg += 1;
+              this.sim.legStartedAtMs = now;
+            }
+          }
+        }
 
         if (this.sim.state.sim_time_s >= this.spec!.duration_s) {
           this.sim.completed = true;

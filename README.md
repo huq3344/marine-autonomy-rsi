@@ -280,3 +280,19 @@ node scripts/test_vlm_odd.mjs            # 本地 mock 云端 API 测 0.1~0.5 Hz
 - 复验脚本：`node scripts/soak_ws_stability.mjs https://marine-autonomy-rsi.pages.dev 120`（插桩页面真实 `WebSocket`，断言上线后 0 次 `onclose`、断连徽章 0 秒、首帧含 `catalog`、无页面错误）。实测 120 s 单连接 0 断开，流量从 ~220 MB/64 s 降至约 40–57 MB/120 s（平均 ~0.4–0.5 MB/s，约 7–8 倍下降）。
 
 
+### 7. 预定航次循迹与碰撞/危险警报修复（3D 实时监督台）
+
+针对反馈「模拟主控船在无序航行、不遵守预定航次指令，碰撞模拟船舶没有任何警报」，定位并修复了以下根因链：
+
+1. **航点与禁航岛屿坐标传参字段名错误（总根因）**：`Live3D.loadScenario` 传给 `nedToWgs84(w, origin)` 的 `origin` 是 `{lat, lon}`，而该函数读取 `origin.lat_deg / origin.lon_deg`，结果所有航点与 `no_go` 多边形都变成 `[null, null]`，被 Rust `parse_pair` 全部丢弃。WASM 内 `brain.waypoints` 为空、`wp_index` 恒为 0、规划器看不到任何陆地。现已改为 `{lat_deg, lon_deg}`。
+2. **防搁浅护栏 `landGuard` 算术死锁**：旧实现无障碍时返回 `maxD=90`（低速上限只有 90 m），而触发阈值是 `c0 < 95`（`90 < 95` 恒成立），且候选转角不含 `0°`（最小 `±15°`）→ 从 t=0 起永久满右舵 18.8° 原地转圈。现已改为无障碍返回 `999`、净空触发阈值 `<70 m`、候选转角包含 `0°` 并按航线对齐评分，正常海域护栏介入占比 <5%。
+3. **首航点捕获死锁与终点原地盘旋**：上游 `LabBrain` 对 `wp_index == 0` 不计算越过判定，避碰时船停在捕获半径外徘徊；桥内新增 `voyage_wp_capture_m` 捕获后处理（非最终航点进入阈值即递增 `wp_index`，Live3D 传 85 m）。航线终点通过桥新增 `set_route` 指令在保留本船位置的前提下自动切换反向往返航次（`meta.voyage.leg_no` 递增），不再绕终点减速盘旋。
+4. **DO 单核 CPU 饱和导致的偶发冻结/WS 握手慢**：真实海图 59 个岸线多边形（约 1540 个顶点）直接传入 Rust `LabBrain` 后，候选航向 rollout 使单次桥 `step` 耗时从 ~1 ms 暴涨至 **~54 ms**（每 tick 225 ms，远超 100 ms 定时周期，CPU 饱和并饿死 WebSocket 握手与广播，也导致本地长仿真测试超时假象）。桥内 `wasm/src/lib.rs` 在 `reset` 时对 `no_go` 做航线走廊过滤（≤1300 m，最多 18 个）与闭合环 Douglas-Peucker 简化（容差 24 m、每多边形 ≤10 顶点、总顶点 ≤180），精确原始多边形仍由 JS 端防搁浅护栏与实体防穿透使用。单次 `step` 降至 **~6 ms**（约 8–9 倍提速）。
+5. **碰撞判据与警报展示**：
+   - 原判据写死中心距 `rng < 14 m`（而本船 6.5×2.2 m、货船 42×10 m，船体早已重叠仍不算碰撞）。现改为**胶囊体（stadium）船体净距 `shipHullGapM`**：两船中线段最短距离减去半宽之和，`gap ≤ 0.8 m` 计入碰撞，滞回去抖（分离至 `gap > 6 m` 或中心距 >600 m 即从接触集合清除，确保同一船再次碰撞能重新计数与报警）。同时修复了 `buildSnapshot` 中 `last_collision_age_s` 误用未定义变量 `now` 导致首次碰撞帧起广播抛错冻结的隐患。
+   - 新增 `meta.live.alarms`（`critical` 碰撞/触礁、`warning` CPA 危险/越界、`info` 护栏）与 `meta.voyage`（航段号、目标 WP、距离、方位、XTE、航线节点）。
+   - 前端 `CloudSupervisorApp.tsx` 新增：控制条下方常驻航行/警报横幅（碰撞与触礁红底闪烁紧急警报、分离后保留 30 s 可确认消除、CPA 危险橙色预警条）、Web Audio 双频蜂鸣警报与「警报声」开关（首次点击页面解锁 AudioContext）、右侧顶部「航次指令执行」面板（目标航点、距离、航向差、指令/实际航向、XTE、航线节点进度列表）、碰撞卡片实时显示船体净距并在碰撞时闪烁高亮。
+   - 仿真目标船初始生成位置距本船起点 ≥220 m（`src/rsi/chart_source.ts`），避免开局即重叠误报。
+6. **回归与验证脚本**：
+   - `node scripts/test_live3d_navigation.mjs`：真实 `Live3D` + WASM 桥端到端验证 WP0 捕获推进、护栏不常锁舵、自动折返航段、碰撞 critical 警报/分离复位/再碰撞计数。
+   - `node scripts/test_live3d_ui_e2e.mjs`：本地真实 `Live3D` + WebSocket 推送至 Chromium 浏览器 UI 的全链路测试（先 `node scripts/build_supervisor.mjs`），验证浏览器内航点推进、红色闪烁碰撞横幅、碰撞卡片与声音开关、分离消除、0 页面错误。

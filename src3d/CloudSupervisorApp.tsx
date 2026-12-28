@@ -68,7 +68,19 @@ interface MetaInfo {
   mock_rudder_hold: boolean;
   pass_now: boolean;
   rule_cited_live: boolean;
-  live: { min_range_m: number; max_xte_m: number; collisions: number; fence_breaches: number; groundings?: number; land_guard_count?: number; land_guard_active?: boolean };
+  live: {
+    min_range_m: number; max_xte_m: number; collisions: number; fence_breaches: number;
+    groundings?: number; land_guard_count?: number; land_guard_active?: boolean;
+    collision_now?: boolean; collision_event_seq?: number; alarm_event_seq?: number;
+    last_collision_name?: string; last_collision_age_s?: number | null;
+    min_hull_gap_m?: number | null; hull_gap_now_m?: number | null; grounded_now?: boolean;
+    danger_count?: number; alarms?: Array<{ level: string; kind: string; text: string }>;
+  };
+  voyage?: {
+    leg_no: number; wp_count: number; wp_index: number; wp_index_raw: number;
+    target_wp_north_m: number; target_wp_east_m: number; target_wp_dist_m: number;
+    target_wp_bearing_deg: number; xte_m: number; waypoints: Array<{ north_m: number; east_m: number }>;
+  };
   perception?: { mode: string; fused_count: number; raw_count: number; bad_sentences: number; fused_tracks?: any[] };
   family?: string; model?: string; tag?: string;
   mode?: 'ai_random' | 'usv30' | 'chart';
@@ -183,6 +195,88 @@ export function CloudSupervisorApp() {
   const [showGenes, setShowGenes] = useState(true);
   const [conn, setConn] = useState<'connecting' | 'open' | 'closed'>('connecting');
   const wsRef = useRef<WebSocket | null>(null);
+  const [soundOn, setSoundOn] = useState(true);
+  const [dismissedSeq, setDismissedSeq] = useState<number>(-1);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const soundOnRef = useRef(soundOn);
+  soundOnRef.current = soundOn;
+  const lastSeqRef = useRef<{ collision: number | null; alarm: number | null }>({ collision: null, alarm: null });
+  const lastWarnBeepRef = useRef<number>(0);
+  const prevCollNowRef = useRef<boolean>(false);
+
+  const unlockAudio = () => {
+    try {
+      const AC = (window as any).AudioContext || (window as any).webkitAudioContext;
+      if (!AC) return;
+      if (!audioCtxRef.current) audioCtxRef.current = new AC();
+      if (audioCtxRef.current && audioCtxRef.current.state === 'suspended') void audioCtxRef.current.resume();
+    } catch { /* ignore */ }
+  };
+  const playBeepPattern = (kind: 'collision' | 'warning') => {
+    if (!soundOnRef.current) return;
+    try {
+      unlockAudio();
+      const ctx = audioCtxRef.current;
+      if (!ctx) return;
+      const t0 = ctx.currentTime;
+      const tones = kind === 'collision' ? [[880, 0], [660, 0.18], [880, 0.36], [660, 0.54]] : [[740, 0], [740, 0.22]];
+      for (const [freq, off] of tones) {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'square';
+        osc.frequency.setValueAtTime(freq, t0 + off);
+        gain.gain.setValueAtTime(0.0001, t0 + off);
+        gain.gain.exponentialRampToValueAtTime(kind === 'collision' ? 0.12 : 0.05, t0 + off + 0.015);
+        gain.gain.exponentialRampToValueAtTime(0.0001, t0 + off + 0.15);
+        osc.connect(gain); gain.connect(ctx.destination);
+        osc.start(t0 + off); osc.stop(t0 + off + 0.16);
+      }
+    } catch { /* audio blocked */ }
+  };
+
+  useEffect(() => {
+    const onGesture = () => unlockAudio();
+    window.addEventListener('pointerdown', onGesture);
+    window.addEventListener('keydown', onGesture);
+    return () => { window.removeEventListener('pointerdown', onGesture); window.removeEventListener('keydown', onGesture); };
+  }, []);
+
+  const liveNow = meta?.live;
+  const collSeq = liveNow?.collision_event_seq ?? 0;
+  const alarmSeq = liveNow?.alarm_event_seq ?? 0;
+  const collNowFlag = !!liveNow?.collision_now;
+  useEffect(() => {
+    if (!meta) return;
+    const prev = lastSeqRef.current;
+    if (prev.collision !== null) {
+      if (collSeq > prev.collision) playBeepPattern('collision');
+      else if (collNowFlag && !prevCollNowRef.current) playBeepPattern('collision');
+      else if ((liveNow?.danger_count ?? 0) > 0 && Date.now() - lastWarnBeepRef.current > 8000) {
+        lastWarnBeepRef.current = Date.now();
+        playBeepPattern('warning');
+      }
+    }
+    prev.collision = collSeq; prev.alarm = alarmSeq;
+    prevCollNowRef.current = collNowFlag;
+  }, [meta?.live?.collision_event_seq, meta?.live?.collision_now, meta?.live?.danger_count]);
+
+  const alarmsArr = liveNow?.alarms ?? [];
+  const collAlarm = alarmsArr.find((a) => a.kind === 'collision' && a.level === 'critical');
+  const recentCollision = !collNowFlag && liveNow?.last_collision_age_s != null && liveNow.last_collision_age_s < 30 && dismissedSeq !== collSeq;
+  const otherCritical = alarmsArr.filter((a) => a.level === 'critical' && a.kind !== 'collision');
+  const warnAlarms = alarmsArr.filter((a) => a.level === 'warning');
+  const infoAlarms = alarmsArr.filter((a) => a.level === 'info');
+  const primaryBanner: { level: 'critical' | 'warning' | 'info'; title: string; detail?: string; kind: string } | null =
+    (collNowFlag || recentCollision) ? {
+      level: 'critical', kind: 'collision',
+      title: collNowFlag ? (collAlarm?.text || `碰撞警报：本船正与目标船发生碰撞！`) : `碰撞警报（${Math.round(liveNow?.last_collision_age_s ?? 0)} 秒前发生）：与 ${liveNow?.last_collision_name || '目标船'} 发生碰撞！`,
+      detail: `累计碰撞 ${liveNow?.collisions ?? 0} 次 · 当前最近船体净距 ${liveNow?.hull_gap_now_m != null ? liveNow.hull_gap_now_m.toFixed(1) + ' m' : '—'} · 历史最小净距 ${liveNow?.min_hull_gap_m != null ? liveNow.min_hull_gap_m.toFixed(1) + ' m' : '—'}`,
+    }
+    : otherCritical.length > 0 ? { level: 'critical', kind: otherCritical[0].kind, title: otherCritical[0].text }
+    : warnAlarms.length > 0 ? { level: 'warning', kind: warnAlarms[0].kind, title: warnAlarms[0].text, detail: warnAlarms.length > 1 ? `另有 ${warnAlarms.length - 1} 条预警` : undefined }
+    : infoAlarms.length > 0 ? { level: 'info', kind: 'guard', title: infoAlarms[0].text }
+    : null;
+
   const [initialPreset] = useState<'day' | 'dusk' | 'night' | 'fog'>(() => {
     const p = new URLSearchParams(location.search).get('preset');
     return p === 'dusk' || p === 'night' || p === 'fog' ? p : 'day';
@@ -394,6 +488,50 @@ export function CloudSupervisorApp() {
         </div>
       </div>
 
+      <style>{`
+        @keyframes csCritFlash { 0%, 100% { background-color: rgba(127, 29, 29, 0.95); border-color: #f87171; } 50% { background-color: rgba(220, 38, 38, 0.85); border-color: #fecaca; } }
+        .cs-crit-flash { animation: csCritFlash 0.85s infinite; }
+      `}</style>
+      <div className="shrink-0 flex items-stretch border-b border-[#1E293B]">
+        {primaryBanner ? (
+          <div
+            data-testid="live-alarm-banner"
+            data-level={primaryBanner.level}
+            data-kind={primaryBanner.kind}
+            className={`flex-1 px-4 py-2 flex items-center gap-3 text-[13px] leading-snug ${
+              primaryBanner.level === 'critical' ? 'cs-crit-flash text-white font-bold border-b-2'
+              : primaryBanner.level === 'warning' ? 'bg-amber-950/90 border-b-2 border-amber-500 text-amber-100 font-semibold'
+              : 'bg-sky-950/80 border-b-2 border-sky-600/60 text-sky-200'
+            }`}
+          >
+            <span className={`px-2 py-0.5 rounded text-[11px] font-mono tracking-wider shrink-0 ${
+              primaryBanner.level === 'critical' ? 'bg-white text-red-700 animate-pulse' : primaryBanner.level === 'warning' ? 'bg-amber-500 text-black' : 'bg-sky-700 text-white'
+            }`}>
+              {primaryBanner.level === 'critical' ? '🔴 紧急警报' : primaryBanner.level === 'warning' ? '⚠ 碰撞预警' : 'ℹ 航行状态'}
+            </span>
+            <div className="flex-1 min-w-0">
+              <div className="truncate" title={primaryBanner.title}>{primaryBanner.title}</div>
+              {primaryBanner.detail && <div className="text-[11px] opacity-90 font-normal">{primaryBanner.detail}</div>}
+            </div>
+            {(primaryBanner.kind === 'collision') && !collNowFlag && (
+              <button onClick={() => { setDismissedSeq(collSeq); }} className="px-2 py-0.5 rounded border border-white/50 text-[11px] cursor-pointer hover:bg-white/10 shrink-0">确认</button>
+            )}
+          </div>
+        ) : (
+          <div data-testid="live-alarm-banner" data-level="none" className="flex-1 px-4 py-1.5 bg-emerald-950/25 text-emerald-200/90 text-[11px] flex items-center">
+            <span>● 航行监视正常：无碰撞、无触礁、无紧迫碰撞危险（累计碰撞 {liveNow?.collisions ?? 0} 次 · 搁浅 {liveNow?.groundings ?? 0} 次）</span>
+          </div>
+        )}
+        <button
+          data-testid="sound-toggle"
+          onClick={() => { unlockAudio(); const next = !soundOn; setSoundOn(next); if (next) playBeepPattern('warning'); }}
+          title="开启或关闭碰撞/危险预警蜂鸣声（浏览器需先点击一次页面解锁音频）"
+          className={`px-3 shrink-0 border-l border-slate-700 text-[11px] font-semibold cursor-pointer ${soundOn ? 'bg-slate-900 text-cyan-200 hover:bg-slate-800' : 'bg-slate-900 text-slate-400 hover:text-slate-200'}`}
+        >
+          {soundOn ? '🔊 警报声开' : '🔇 警报声关'}
+        </button>
+      </div>
+
       <div className="flex-1 min-h-0 flex">
         <div className="flex-1 min-w-0 flex flex-col">
           {/* View switcher + ECDIS layer controls */}
@@ -566,6 +704,56 @@ export function CloudSupervisorApp() {
         <aside className="w-[360px] shrink-0 border-l border-[#1E293B] bg-[#0A0F1A] overflow-y-auto p-3 space-y-3">
           {meta && rust && (
             <>
+              {meta.voyage && snapshot && (() => {
+                const v = meta.voyage!;
+                const ownHdgDeg = (((snapshot.ownship.heading_rad * 180 / Math.PI) % 360) + 360) % 360;
+                const hdgErr = ((v.target_wp_bearing_deg - ownHdgDeg + 540) % 360) - 180;
+                const ownOx = snapshot.ownship.north_m, ownOy = snapshot.ownship.east_m;
+                return (
+                  <section className="rounded border border-emerald-500/40 bg-[#0A1C1E] p-3 space-y-2" data-testid="voyage-panel">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-semibold text-emerald-200">航次指令执行（预定航线跟踪）</span>
+                      <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-emerald-950 text-emerald-300 border border-emerald-700/60">第 {v.leg_no} 航段往返</span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-1.5 text-[11px] font-mono">
+                      <div className="bg-[#071216] p-2 rounded border border-slate-800">
+                        <div className="text-slate-400 text-[10px]">当前目标航点</div>
+                        <div className="text-emerald-300 font-bold text-sm" data-testid="voyage-wp-label">WP {v.wp_index + 1}/{v.wp_count}</div>
+                      </div>
+                      <div className="bg-[#071216] p-2 rounded border border-slate-800">
+                        <div className="text-slate-400 text-[10px]">距目标航点</div>
+                        <div className="text-cyan-200 font-bold text-sm" data-testid="voyage-wp-dist">{v.target_wp_dist_m.toFixed(0)} m</div>
+                      </div>
+                      <div className="bg-[#071216] p-2 rounded border border-slate-800">
+                        <div className="text-slate-400 text-[10px]">目标方位 / 航向差</div>
+                        <div className="text-slate-200">{v.target_wp_bearing_deg.toFixed(0)}° / <span className={Math.abs(hdgErr) < 25 ? 'text-emerald-300' : 'text-amber-300'}>{hdgErr >= 0 ? '+' : ''}{hdgErr.toFixed(0)}°</span></div>
+                      </div>
+                      <div className="bg-[#071216] p-2 rounded border border-slate-800">
+                        <div className="text-slate-400 text-[10px]">指令航向 / 实际航向</div>
+                        <div className="text-slate-200">{rust.desired_heading_deg.toFixed(0)}° / {ownHdgDeg.toFixed(0)}°</div>
+                      </div>
+                    </div>
+                    <div className="text-[10px] font-mono text-slate-400 flex justify-between">
+                      <span>横向偏航 XTE: <b className="text-cyan-200">{Number(v.xte_m ?? 0).toFixed(0)}m</b></span>
+                      <span>指令舵角: <b className="text-slate-200">{(snapshot.ownship.rudder_cmd_rad * 180 / Math.PI).toFixed(1)}°</b></span>
+                    </div>
+                    <div className="max-h-32 overflow-y-auto space-y-0.5 pt-1 border-t border-slate-800/80">
+                      {v.waypoints.map((wp, i) => {
+                        const d = Math.hypot(wp.north_m - ownOx, wp.east_m - ownOy);
+                        const active = i === v.wp_index;
+                        const done = i < v.wp_index;
+                        return (
+                          <div key={i} className={`flex justify-between items-center px-2 py-0.5 rounded text-[10px] font-mono ${active ? 'bg-emerald-900/60 text-emerald-200 border border-emerald-600/50' : done ? 'text-emerald-500/80' : 'text-slate-400'}`}>
+                            <span>{done ? '✓' : active ? '➤' : '·'} WP{i + 1} {active ? '(驶向中)' : done ? '(已过)' : ''}</span>
+                            <span>({wp.north_m.toFixed(0)}, {wp.east_m.toFixed(0)}) · {d.toFixed(0)}m</span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </section>
+                );
+              })()}
+
               <section className="rounded border border-cyan-500/30 bg-[#0C182B] p-3 space-y-2">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-semibold text-cyan-200">当前 3D 场景与冠军参数</span>
@@ -667,12 +855,14 @@ export function CloudSupervisorApp() {
                     <div className={`text-sm font-bold ${meta.live.max_xte_m > meta.max_xte_m ? 'text-rose-400' : 'text-cyan-200'}`}>{meta.live.max_xte_m.toFixed(1)}m</div>
                     <div className="text-[9px] text-slate-500">上限 {meta.max_xte_m}m</div>
                   </div>
-                  <div className="bg-[#0B111D] rounded p-1.5 border border-slate-800">
-                    <div className="text-[10px] text-slate-500">碰撞/越界</div>
-                    <div className={`text-sm font-bold ${meta.live.collisions + meta.live.fence_breaches > 0 ? 'text-rose-400' : 'text-emerald-300'}`}>
+                  <div data-testid="collision-card" className={`rounded p-1.5 border ${meta.live.collision_now ? 'bg-red-900/60 border-red-400 cs-crit-flash' : meta.live.collisions > 0 ? 'bg-rose-950/30 border-rose-700/60' : 'bg-[#0B111D] border-slate-800'}`}>
+                    <div className="text-[10px] text-slate-400">碰撞 / 越界</div>
+                    <div className={`text-sm font-bold ${meta.live.collisions + meta.live.fence_breaches > 0 ? 'text-rose-300' : 'text-emerald-300'}`}>
                       {meta.live.collisions}/{meta.live.fence_breaches}
                     </div>
-                    <div className="text-[9px] text-slate-500">搁浅 {meta.live.groundings ?? 0} · 碰/越界</div>
+                    <div className={`text-[9px] font-mono ${meta.live.collision_now ? 'text-white font-bold' : 'text-slate-400'}`}>
+                      {meta.live.collision_now ? '碰撞中! ' : '净距 '}{meta.live.hull_gap_now_m != null ? `${meta.live.hull_gap_now_m.toFixed(1)}m` : (meta.live.min_hull_gap_m != null ? `min ${meta.live.min_hull_gap_m}m` : '—')}
+                    </div>
                   </div>
                 </div>
                 <div className="space-y-1.5 pt-1">

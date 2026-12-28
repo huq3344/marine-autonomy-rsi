@@ -837,6 +837,8 @@ export function buildRealChartScenario(bundle: CuratedChartBundle, seed = 202612
           const p2 = { north_m: anchor.north_m - Math.cos(ang) * ring * 0.5, east_m: anchor.east_m - Math.sin(ang) * ring * 0.5 };
           const len = Math.hypot(p2.north_m - p1.north_m, p2.east_m - p1.east_m);
           if (len < 160 || len > 700) continue;
+          if (Math.hypot(p1.north_m - route.start.north_m, p1.east_m - route.start.east_m) < 220) continue;
+          if (Math.hypot(p2.north_m - route.start.north_m, p2.east_m - route.start.east_m) < 220) continue;
           if (minLandClearance(p1, landPolys, true) < 80 || minLandClearance(p2, landPolys, true) < 80) continue;
           if (segmentClearance(p1, p2, landPolys, 12) < 70) continue;
           candidates.push({ a: p1, b: p2 });
