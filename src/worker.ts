@@ -249,14 +249,14 @@ export default {
         if (req.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
           return json({ ok: false, error: 'expected websocket upgrade' }, 426);
         }
-        const id = env.LIVE3D.idFromName('global-live3d-supervisor');
+        const id = env.LIVE3D.idFromName('global-live3d-supervisor-v2');
         const doStub = env.LIVE3D.get(id);
         return doStub.fetch('https://internal/ws', req);
       }
 
       // Load a specific scenario spec (e.g. from the AI training UI injection list) into live 3D stream
       if (path === '/api/live3d/load-spec' && req.method === 'POST') {
-        const id = env.LIVE3D.idFromName('global-live3d-supervisor');
+        const id = env.LIVE3D.idFromName('global-live3d-supervisor-v2');
         const doStub = env.LIVE3D.get(id);
         const resp = await doStub.fetch('https://internal/load-spec', {
           method: 'POST', headers: { 'Content-Type': 'application/json' }, body: await req.text(),
@@ -265,7 +265,7 @@ export default {
         return new Response(text, { status: resp.status, headers: CORS });
       }
       if ((path === '/api/live3d/ais-config' && req.method === 'POST') || (path === '/api/live3d/load-chart' && req.method === 'POST')) {
-        const id = env.LIVE3D.idFromName('global-live3d-supervisor');
+        const id = env.LIVE3D.idFromName('global-live3d-supervisor-v2');
         const doStub = env.LIVE3D.get(id);
         const sub = path.endsWith('ais-config') ? '/ais-config' : '/load-chart';
         const resp = await doStub.fetch('https://internal' + sub, {
@@ -274,7 +274,7 @@ export default {
         return new Response(await resp.text(), { status: resp.status, headers: CORS });
       }
       if (path === '/api/live3d/status') {
-        const id = env.LIVE3D.idFromName('global-live3d-supervisor');
+        const id = env.LIVE3D.idFromName('global-live3d-supervisor-v2');
         const doStub = env.LIVE3D.get(id);
         const resp = await doStub.fetch('https://internal/status');
         const text = await resp.text();

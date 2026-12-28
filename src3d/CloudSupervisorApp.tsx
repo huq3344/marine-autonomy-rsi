@@ -94,6 +94,15 @@ interface MetaInfo {
     vessels_in_view: number; dr_count: number; attribution: string; min_real_ais_range_m?: number | null;
   };
   family_filter?: string; fault_filter?: string; intensity?: number;
+  land_guard_enabled?: boolean; visibility_nm?: number; cruise_speed_ms?: number;
+  hazard_injection?: {
+    enabled?: boolean; intensity?: number; injected_total?: number; rejected_total?: number;
+    next_auto_in_s?: number | null; last_reject_reason?: string;
+    active_events?: Array<{ id: string; name: string; kind: string; first_tcpa_s?: number; first_dcpa_m?: number; target_count?: number }>;
+    recent_events?: Array<{ id: string; name: string; started_sim_s: number; target_count: number; manual: boolean; first_tcpa_s?: number; first_dcpa_m?: number; note?: string }>;
+    templates?: Array<{ id: string; name: string; kind: string; description: string }>;
+    last_manual_result?: { ok: boolean; reason?: string; name?: string; at_sim_s?: number } | null;
+  };
   use_latest_champion?: boolean; viewers?: number;
   applied_gene?: Record<string, number | string>;
   champion_gene?: Record<string, number | string>;
@@ -191,6 +200,8 @@ export function CloudSupervisorApp() {
   const [injFamily, setInjFamily] = useState<string>('random');
   const [injFault, setInjFault] = useState<string>('none');
   const [injIntensity, setInjIntensity] = useState<number>(0.55);
+  const [liveIntensity, setLiveIntensity] = useState<number>(0.55);
+  useEffect(() => { if (typeof meta?.intensity === 'number') setLiveIntensity(meta.intensity); }, [meta?.intensity]);
   const [copied, setCopied] = useState(false);
   const [showGenes, setShowGenes] = useState(true);
   const [conn, setConn] = useState<'connecting' | 'open' | 'closed'>('connecting');
@@ -487,6 +498,72 @@ export function CloudSupervisorApp() {
           ))}
         </div>
       </div>
+
+      {/* 真实海图航行中动态危险紧迫局面注入与航次控制（Phase 1） */}
+      {meta?.mode === 'chart' && (
+        <div data-testid="chart-hazard-bar" className="shrink-0 border-b border-amber-800/40 bg-[#111827] px-3 py-2 flex flex-wrap items-center gap-2 text-[11px]">
+          <span className="text-amber-300 font-semibold">⚓ 海图航次动态注入</span>
+          <label className="flex items-center gap-1.5 cursor-pointer text-slate-200" title="开启后，在当前真实海图航行途中按随机时刻自动注入各类紧迫局面，并做防贴脸安全预检">
+            <input type="checkbox" checked={meta.hazard_injection?.enabled ?? true} onChange={(e) => send({ type: 'set_live_options', chartHazardEnabled: e.target.checked })} className="accent-amber-500" />
+            航行中随机危险注入
+          </label>
+          <label className="flex items-center gap-1.5 text-slate-300">
+            危险强度 <input type="range" min="0.1" max="1" step="0.05" value={liveIntensity} onChange={(e) => { const v = Number(e.target.value); setLiveIntensity(v); send({ type: 'set_live_options', intensity: v }); }} className="w-16 accent-amber-500" />
+            <span className="font-mono text-amber-300 w-7">{liveIntensity.toFixed(2)}</span>
+          </label>
+          <span className="font-mono text-slate-400 text-[10px]">
+            已注入 {meta.hazard_injection?.injected_total ?? 0} 批 · 安全预检拦截 {meta.hazard_injection?.rejected_total ?? 0} · 下次随机约 {meta.hazard_injection?.next_auto_in_s ?? '-'}s
+          </span>
+          <div className="flex items-center gap-1 ml-auto">
+            <span className="text-slate-400 text-[10px]">外部代打护栏:</span>
+            <button
+              data-testid="toggle-land-guard"
+              onClick={() => send({ type: 'set_live_options', landGuardEnabled: !(meta.land_guard_enabled ?? true) })}
+              title="开启时，正前方70m内出现陆地由外部护栏接管打舵防搁浅；关闭后完全按 PolicyBridge 输出的舵/推航行，触礁如实记录（训练评估应关闭）"
+              className={`px-2 py-0.5 rounded border cursor-pointer font-semibold ${(meta.land_guard_enabled ?? true) ? 'bg-emerald-950 border-emerald-600 text-emerald-200' : 'bg-rose-950 border-rose-500 text-rose-200'}`}
+            >{(meta.land_guard_enabled ?? true) ? '开（演示防搁浅）' : '关（纯策略输出）'}</button>
+            <span className="font-mono text-slate-400 text-[10px]">代打 {meta.live?.land_guard_count ?? 0} 次</span>
+          </div>
+          <div className="w-full flex flex-wrap items-center gap-1.5 pt-1 border-t border-slate-800/70">
+            <span className="text-slate-400 text-[10px] mr-1">手动即时注入紧迫局面（航行途中直接触发）：</span>
+            {(meta.hazard_injection?.templates ?? [
+              { id: 'crossing_starboard', name: '右舷交叉相遇', kind: 'collision', description: '' },
+              { id: 'head_on_close', name: '狭水道近距对遇', kind: 'collision', description: '' },
+              { id: 'port_cross_approach', name: '左舷交叉切入', kind: 'collision', description: '' },
+              { id: 'overtake_bow_cut', name: '追越后抢越船头', kind: 'collision', description: '' },
+              { id: 'multi_ship_crossing', name: '多船交叉会遇', kind: 'collision', description: '' },
+              { id: 'fishing_ais_blackout', name: '渔船群+AIS静默', kind: 'compound', description: '' },
+              { id: 'fog_bank_encounter', name: '浓雾团+静默船接近', kind: 'compound', description: '' },
+              { id: 'gnss_spoof_hazard', name: 'GNSS欺骗偏移', kind: 'sensor', description: '' },
+              { id: 'actuator_degradation', name: '舵机迟滞/推力衰减', kind: 'actuator', description: '' },
+            ]).map((t) => (
+              <button
+                key={t.id}
+                data-testid={`inject-hazard-${t.id}`}
+                onClick={() => send({ type: 'inject_hazard', templateId: t.id })}
+                title={t.description || t.name}
+                className={`px-2 py-0.5 rounded border cursor-pointer text-[10px] font-semibold transition hover:brightness-125 ${
+                  t.kind === 'collision' ? 'bg-rose-950/70 border-rose-600/60 text-rose-200'
+                  : t.kind === 'compound' ? 'bg-amber-950/70 border-amber-600/60 text-amber-200'
+                  : t.kind === 'sensor' ? 'bg-purple-950/70 border-purple-600/60 text-purple-200'
+                  : 'bg-sky-950/70 border-sky-600/60 text-sky-200'
+                }`}
+              >{t.name}</button>
+            ))}
+            {meta.hazard_injection?.last_manual_result && (
+              <span className={`text-[10px] ml-1 font-semibold ${meta.hazard_injection.last_manual_result.ok ? 'text-emerald-300' : 'text-amber-300'}`}>
+                {meta.hazard_injection.last_manual_result.ok ? `✓ 已注入：${meta.hazard_injection.last_manual_result.name}` : `已拒绝：${meta.hazard_injection.last_manual_result.reason}`}
+              </span>
+            )}
+            {(meta.visibility_nm ?? 10) < 1.2 && <span className="text-amber-200 font-mono text-[10px] bg-amber-950/70 px-1.5 rounded">当前能见度 {meta.visibility_nm?.toFixed(2)} NM</span>}
+          </div>
+          {(meta.hazard_injection?.recent_events?.length ?? 0) > 0 && (
+            <div className="w-full text-[10px] text-slate-400 truncate" title={(meta.hazard_injection?.recent_events ?? []).map((e) => `${e.name}(${e.target_count}船${e.first_tcpa_s != null ? `, TCPA ${e.first_tcpa_s}s / DCPA ${e.first_dcpa_m}m` : ''})`).join('；')}>
+              最近局面：{(meta.hazard_injection?.recent_events ?? []).slice(0, 4).map((e) => `${e.manual ? '手动' : '随机'}·${e.name}${e.first_tcpa_s != null ? ` [TCPA ${e.first_tcpa_s}s / DCPA ${e.first_dcpa_m}m]` : ''}`).join(' ｜ ')}
+            </div>
+          )}
+        </div>
+      )}
 
       <style>{`
         @keyframes csCritFlash { 0%, 100% { background-color: rgba(127, 29, 29, 0.95); border-color: #f87171; } 50% { background-color: rgba(220, 38, 38, 0.85); border-color: #fecaca; } }

@@ -23,8 +23,9 @@ import { WasmBridge } from './rsi/evaluator.ts';
 import { RawPlotGenerator, DEFAULT_PERCEPTION } from './rsi/raw_perception.ts';
 import {
   CURATED_CHARTS, buildRealChartScenario, getCuratedBundleById,
-  minLandClearance, resolveSolidGrounding, type ChartObstaclePoly,
+  minLandClearance, resolveSolidGrounding, planContinuationRoute, computeLegSpeedProfile, type ChartObstaclePoly,
 } from './rsi/chart_source.ts';
+import { ChartHazardEngine, HAZARD_TEMPLATES, type TriggerResult } from './rsi/chart_hazard_injector.ts';
 import { PelyrPoller, type LiveAisProjected } from './rsi/ais_live.ts';
 import { wgs84ToNed } from './usv_sim/coords.ts';
 
@@ -128,6 +129,16 @@ export class Live3D {
   private aisPollInFlight = false;
   private aisPollTimerRealMs = 0;
   private landGuardCount = 0;
+  private landGuardEnabled = true;
+  private chartHazardEnabled = true;
+  private hazardEngine: ChartHazardEngine | null = null;
+  private baseVisibilityNm = 10;
+  private currentVisibilityNm = 10;
+  private legSpeedProfile: number[] = [];
+  private currentCruiseSpeedMs = 4.0;
+  private chartPolysCache: ChartObstaclePoly[] = [];
+  private chartPolysKey = '';
+  private lastManualHazardResult: { ok: boolean; reason?: string; name?: string; at_sim_s?: number } | null = null;
 
   private championGene: Gene = { ...SEED_CHAMPION_GENE };
   private famWeights: number[] = FAMILIES.map(() => 1);
@@ -165,6 +176,8 @@ export class Live3D {
         this.familyFilter = saved.familyFilter ?? 'random';
         this.faultFilter = saved.faultFilter ?? 'none';
         this.intensity = saved.intensity ?? 0.55;
+        this.landGuardEnabled = typeof saved.landGuardEnabled === 'boolean' ? saved.landGuardEnabled : true;
+        this.chartHazardEnabled = typeof saved.chartHazardEnabled === 'boolean' ? saved.chartHazardEnabled : true;
         this.perceptionMode = saved.perceptionMode === 'off' || saved.perceptionMode === 'nmea' ? saved.perceptionMode : 'raw_plots';
         // Protocol v4.1: upgrade live supervisor to real OpenSeaMap chart mode by default
         this.chartMode = typeof saved.chartMode === 'boolean' ? saved.chartMode : true;
@@ -206,6 +219,7 @@ export class Live3D {
         familyFilter: this.familyFilter, faultFilter: this.faultFilter, intensity: this.intensity,
         perceptionMode: this.perceptionMode,
         chartMode: this.chartMode, chartAreaId: this.chartAreaId,
+        landGuardEnabled: this.landGuardEnabled, chartHazardEnabled: this.chartHazardEnabled,
         aisConfig: { provider: this.aisProvider, apiKey: this.aisApiKey, bboxRadiusKm: this.aisBboxRadiusKm },
         resultsLog: this.resultsLog.slice(0, 30), sessionStats: this.sessionStats,
         recentSpecs: this.recentSpecs.slice(0, 20), currentSpec: this.spec,
@@ -326,6 +340,16 @@ export class Live3D {
     });
 
     this.spec = sc;
+    this.chartPolysKey = '';
+    this.baseVisibilityNm = scenarioVisibilityNm(sc);
+    this.currentVisibilityNm = this.baseVisibilityNm;
+    this.legSpeedProfile = Array.isArray(sc.chart_meta?.leg_speed_profile_ms)
+      ? sc.chart_meta.leg_speed_profile_ms.slice()
+      : computeLegSpeedProfile({ north_m: sc.ownship_init.north_m, east_m: sc.ownship_init.east_m }, sc.waypoints, this.chartObstaclePolys());
+    this.currentCruiseSpeedMs = sc.target_speed_ms ?? 4.0;
+    const seedNum = sc.id.split('').reduce((h: number, ch: string) => ((h * 31) + ch.charCodeAt(0)) >>> 0, 7);
+    this.hazardEngine = (sc.family === 'open_seamap_chart' || this.mode === 'chart') ? new ChartHazardEngine(seedNum, this.intensity) : null;
+    this.lastManualHazardResult = null;
     if (saveRecent) {
       this.recentSpecs = [sc, ...this.recentSpecs.filter((s) => s.id !== sc.id)].slice(0, 20);
     }
@@ -374,7 +398,44 @@ export class Live3D {
       id: `manual-${ft}-${i}`, type: ft, label: MANUAL_FAULT_META[ft]?.label ?? ft,
       enabled: true, start_time_s: 0, duration_s: null, value: MANUAL_FAULT_META[ft]?.value,
     }));
-    return [...base, ...manual];
+    const dyn = this.hazardEngine && this.sim ? this.hazardEngine.activeFaults(this.sim.state.sim_time_s) : [];
+    return [...base, ...manual, ...dyn];
+  }
+
+  private chartObstaclePolys(): ChartObstaclePoly[] {
+    if (this.chartPolysKey === (this.spec?.id ?? '') && this.chartPolysCache.length) return this.chartPolysCache;
+    this.chartPolysCache = (this.spec?.no_go_zones ?? []).map((z: any) => ({
+      id: z.id, name: z.name ?? z.id, chart_kind: z.chart_kind ?? 'land', height_m: z.height_m ?? 10,
+      solid: z.solid !== false, vertices: z.vertices,
+    }));
+    this.chartPolysKey = this.spec?.id ?? '';
+    return this.chartPolysCache;
+  }
+
+  private ownMotion() {
+    const st = this.sim.state;
+    return { north_m: st.north_m, east_m: st.east_m, heading_rad: st.heading_rad, sog_ms: st.sog_ms || 3.2 };
+  }
+
+  private applyHazardResults(results: TriggerResult[]): void {
+    for (const r of results) {
+      if (!r.ok || !r.targetsToAdd.length) continue;
+      for (const t of r.targetsToAdd) this.sim.targets.push(t);
+    }
+  }
+
+  private injectHazardNow(templateId: string): void {
+    if (!this.sim || !this.spec) return;
+    if (!this.hazardEngine) {
+      this.hazardEngine = new ChartHazardEngine(Math.floor(Math.random() * 1_000_000) + 17, this.intensity);
+    }
+    this.hazardEngine.setIntensity(this.intensity);
+    const polys = this.chartObstaclePolys();
+    const solidPolys = polys.filter((p) => p.solid !== false);
+    const res = this.hazardEngine.trigger(templateId, this.sim.state.sim_time_s, this.ownMotion(), this.sim.targets, solidPolys, polys, true);
+    this.applyHazardResults([res]);
+    this.lastManualHazardResult = { ok: res.ok, ...(res.reason ? { reason: res.reason } : {}), ...(res.event ? { name: res.event.name } : {}), at_sim_s: Number(this.sim.state.sim_time_s.toFixed(1)) };
+    this.broadcastNow();
   }
 
   private rustEstNed(): { north_m: number; east_m: number } {
@@ -477,6 +538,17 @@ export class Live3D {
     if (dangerTargets.length > 0) {
       const top = dangerTargets.slice(0, 3).map((t: any) => `${t.name || t.id}（实距 ${t.range_m.toFixed(0)}m / CPA ${t.cpa_m.toFixed(0)}m / TCPA ${Math.max(0, t.tcpa_s).toFixed(0)}s）`).join('；');
       alarms.push({ level: 'warning', kind: 'cpa', text: `碰撞危险预警：${top}` });
+    }
+    if (this.hazardEngine) {
+      for (const ev of this.hazardEngine.stats(state.sim_time_s, this.chartHazardEnabled).active_events.slice(0, 2)) {
+        alarms.push({
+          level: 'warning', kind: 'hazard_inject',
+          text: `动态注入局面生效中：${ev.name}${ev.first_tcpa_s != null ? `（首船 TCPA ${ev.first_tcpa_s}s / DCPA ${ev.first_dcpa_m}m / 初始净距 ${ev.min_spawn_clear_m}m）` : ''}`,
+        });
+      }
+    }
+    if (this.currentVisibilityNm < 1.2) {
+      alarms.push({ level: 'warning', kind: 'visibility', text: `浓雾低能见度（${this.currentVisibilityNm.toFixed(2)} 海里）：光电/视觉通道失效，转入雷达/AIS 避碰` });
     }
     if (this.sim.landGuardActive) alarms.push({ level: 'info', kind: 'guard', text: `防搁浅护栏介入中：正转向深水安全水域` });
     const evidenceZh = `${this.sim.landGuardActive ? '[防搁浅护栏介入] ' : ''}航次 ${this.sim.voyageLeg} · 目标 WP ${wpIndexNow + 1}/${activeWps.length}（距 ${wpDistM.toFixed(0)}m）· 指令航向 ${desHdgDeg.toFixed(1)}° / 航速 ${(lastResp.desired_speed_ms ?? 0).toFixed(2)} m/s · 规划最小净距 ${(lastResp.plan_min_d ?? 999).toFixed(0)} m`;
@@ -601,6 +673,12 @@ export class Live3D {
           xte_m: lastResp.xte_m ?? 0, waypoints: activeWps,
         },
         chart_mode: this.chartMode && this.mode === 'chart',
+        land_guard_enabled: this.landGuardEnabled,
+        visibility_nm: Number(this.currentVisibilityNm.toFixed(2)),
+        cruise_speed_ms: Number(this.currentCruiseSpeedMs.toFixed(2)),
+        hazard_injection: this.hazardEngine
+          ? { ...this.hazardEngine.stats(state.sim_time_s, this.chartHazardEnabled), last_manual_result: this.lastManualHazardResult, templates: HAZARD_TEMPLATES }
+          : { enabled: this.chartHazardEnabled, intensity: this.intensity, injected_total: 0, rejected_total: 0, next_auto_in_s: null, active_events: [], recent_events: [], templates: HAZARD_TEMPLATES, last_manual_result: this.lastManualHazardResult },
         chart_area_id: this.chartAreaId,
         chart_areas: CURATED_CHARTS.map((b) => ({ id: b.id, name: b.name, description: b.description, center: b.center })),
         ais_live: { ...aisStatus, min_real_ais_range_m: minRealAisRange === Infinity ? null : Number(minRealAisRange.toFixed(1)) },
@@ -797,9 +875,9 @@ export class Live3D {
             ts_ms: Math.round(obs.sim_time_s * 1000),
             dt_s: 0.1,
             link_ok: obs.link_ok,
-            cruise_speed_ms: this.spec!.target_speed_ms,
+            cruise_speed_ms: this.currentCruiseSpeedMs,
             voyage_wp_capture_m: 85,
-            visibility_nm: scenarioVisibilityNm(this.spec),
+            visibility_nm: this.currentVisibilityNm,
             own: {
               lat: obs.gnss_lat_deg, lon: obs.gnss_lon_deg,
               heading_deg: ((obs.compass_heading_rad * RAD2DEG) % 360 + 360) % 360,
@@ -815,7 +893,7 @@ export class Live3D {
             .filter((v) => Math.hypot(v.north_m - this.sim!.state.north_m, v.east_m - this.sim!.state.east_m) < 8000)
             .slice(0, 45);
           if (this.sim.percGen) {
-            const pp = this.sim.percGen.sample(this.sim.state, this.sim.targets, this.spec, obs, 0.1, br);
+            const pp = this.sim.percGen.sample(this.sim.state, this.sim.targets, { ...this.spec, visibility_nm: this.currentVisibilityNm }, obs, 0.1, br);
             if (this.sim.percMode === 'nmea') {
               const lines = pp.ioLines.slice();
               for (const v of realAisNearby) {
@@ -853,7 +931,7 @@ export class Live3D {
         // Terminal anti-grounding helm interlock (physical plant boundary): prevents crossing solid islands
         const solidPolys: ChartObstaclePoly[] = this.sim.solidPolys || [];
         let landGuardNow = false;
-        if (solidPolys.length && !this.mockRudderHold) {
+        if (solidPolys.length && !this.mockRudderHold && this.landGuardEnabled) {
           const st = this.sim.state;
           const clearAhead = (offDeg: number) => {
             const h = st.heading_rad + offDeg * DEG2RAD;
@@ -965,6 +1043,32 @@ export class Live3D {
           this.sim.hullGapNow = hullGapNow;
           this.sim.hullTouchIds = touchIds;
 
+          // Smooth per-leg voyage speed profile update (4 m/s default -> tighter in narrow clearance legs)
+          const wpRawIdx = Math.max(0, Math.round(Number(this.sim.lastResp?.wp_index ?? 0)));
+          const targetCruise = this.legSpeedProfile.length
+            ? this.legSpeedProfile[Math.min(this.legSpeedProfile.length - 1, wpRawIdx)]
+            : (this.spec.target_speed_ms ?? 4.0);
+          this.currentCruiseSpeedMs = Number((this.currentCruiseSpeedMs + Math.max(-0.06, Math.min(0.06, targetCruise - this.currentCruiseSpeedMs))).toFixed(3));
+
+          // 2 Hz dynamic hazard injection & target lifecycle management (during ongoing voyage)
+          if (this.hazardEngine && this.sim.stepIdx % 25 === 0 && !this.sim.completed) {
+            const simT = this.sim.state.sim_time_s;
+            const polys = this.chartObstaclePolys();
+            const solidOnly = polys.filter((p) => p.solid !== false);
+            const om = this.ownMotion();
+            this.hazardEngine.setIntensity(this.intensity);
+            const expired = this.hazardEngine.pruneExpired(simT, om, this.sim.targets);
+            if (expired.length) {
+              const rm = new Set(expired);
+              this.sim.targets = this.sim.targets.filter((t: any) => !rm.has(t.id));
+            }
+            const autoRes = this.hazardEngine.updateAuto(simT, om, this.sim.targets, solidOnly, polys, this.chartHazardEnabled && this.mode === 'chart');
+            this.applyHazardResults(autoRes);
+            this.currentVisibilityNm = this.hazardEngine.visibilityNm(this.baseVisibilityNm, simT);
+          } else if (this.hazardEngine && this.sim.stepIdx % 25 === 0) {
+            this.currentVisibilityNm = this.hazardEngine.visibilityNm(this.baseVisibilityNm, this.sim.state.sim_time_s);
+          }
+
           // 2 Hz fence & round-trip voyage continuation
           if (this.sim.stepIdx % 50 === 0) {
             this.sim.fenceInsideNames = (this.spec.no_go_zones || [])
@@ -977,14 +1081,19 @@ export class Live3D {
             const wpi = this.sim.lastResp?.wp_index ?? 0;
             const dLast = Math.hypot(lastWp.north_m - this.sim.state.north_m, lastWp.east_m - this.sim.state.east_m);
             if (wpi >= awps.length - 1 && dLast < 115 && now - this.sim.legStartedAtMs > 15000) {
-              const rawNext = [...awps.slice(0, -1).reverse(), { north_m: this.sim.routeStartNed.north_m, east_m: this.sim.routeStartNed.east_m }]
-                .filter((p: any) => Math.hypot(p.north_m - this.sim.state.north_m, p.east_m - this.sim.state.east_m) > 50);
-              const nextWps = rawNext.length ? rawNext : [{ north_m: this.sim.routeStartNed.north_m, east_m: this.sim.routeStartNed.east_m }];
+              const cont = this.mode === 'chart' || this.spec.family === 'open_seamap_chart'
+                ? planContinuationRoute(this.sim.state, awps, this.sim.routeStartNed, this.chartObstaclePolys(), Math.round(now))
+                : {
+                    waypoints: [...awps.slice(0, -1).reverse(), { north_m: this.sim.routeStartNed.north_m, east_m: this.sim.routeStartNed.east_m }]
+                      .filter((p: any) => Math.hypot(p.north_m - this.sim.state.north_m, p.east_m - this.sim.state.east_m) > 50),
+                  };
+              const nextWps = cont.waypoints.length ? cont.waypoints : [{ north_m: this.sim.routeStartNed.north_m, east_m: this.sim.routeStartNed.east_m }];
+              this.legSpeedProfile = computeLegSpeedProfile(this.sim.state, nextWps, this.chartObstaclePolys());
               const pairs = nextWps.map((w: any) => {
                 const g = nedToWgs84({ north_m: w.north_m, east_m: w.east_m }, { lat_deg: sc_origin_lat(this.spec), lon_deg: sc_origin_lon(this.spec) });
                 return [g.lat_deg, g.lon_deg];
               });
-              br.request({ type: 'set_route', waypoints: pairs, cruise_speed_ms: this.spec.target_speed_ms });
+              br.request({ type: 'set_route', waypoints: pairs, cruise_speed_ms: this.legSpeedProfile[0] ?? this.spec.target_speed_ms });
               this.sim.activeWaypoints = nextWps.map((w: any) => ({ north_m: w.north_m, east_m: w.east_m }));
               this.sim.voyageLeg += 1;
               this.sim.legStartedAtMs = now;
@@ -1007,6 +1116,9 @@ export class Live3D {
       case 'next_random':
         if (this.mode === 'chart' || this.chartMode) {
           if (typeof msg.chartAreaId === 'string' && getCuratedBundleById(msg.chartAreaId)) this.chartAreaId = msg.chartAreaId;
+          if (typeof msg.intensity === 'number') this.intensity = Math.max(0, Math.min(1, msg.intensity));
+          if (typeof msg.hazardInjection === 'boolean') this.chartHazardEnabled = msg.hazardInjection;
+          void this.persistControl();
           void this.loadChartScenario(this.chartAreaId);
           break;
         }
@@ -1016,6 +1128,14 @@ export class Live3D {
         void this.loadNextAiScenario('manual_next');
         break;
       case 'set_live_options':
+        if (typeof msg.chartHazardEnabled === 'boolean') this.chartHazardEnabled = msg.chartHazardEnabled;
+        if (typeof msg.landGuardEnabled === 'boolean') this.landGuardEnabled = msg.landGuardEnabled;
+        if (msg.chartHazardEnabled !== undefined || msg.landGuardEnabled !== undefined) {
+          if (typeof msg.intensity === 'number') this.intensity = Math.max(0, Math.min(1, msg.intensity));
+          void this.persistControl();
+          this.broadcastNow();
+          if (!msg.mode) break;
+        }
         if (msg.mode === 'chart' || msg.mode === 'ai_random' || msg.mode === 'usv30') {
           this.mode = msg.mode;
           this.chartMode = msg.mode === 'chart';
@@ -1084,6 +1204,19 @@ export class Live3D {
         break;
       case 'set_faults':
         if (Array.isArray(msg.faults)) this.manualFaults = msg.faults.filter((f: any) => typeof f === 'string' && f in MANUAL_FAULT_META);
+        break;
+      case 'inject_hazard':
+        if (typeof msg.templateId === 'string') {
+          if (this.paused) this.paused = false;
+          this.injectHazardNow(msg.templateId);
+        }
+        break;
+      case 'restart_isolate':
+        // Operational lever: cleanly abort this Live3D DO isolate so the next connection boots the latest deployed code.
+        for (const c of Array.from(this.clients)) { try { (c as any).close(1000, 'restart'); } catch { /* ignore */ } }
+        this.clients.clear();
+        this.stopLoop();
+        this.ctx.abort();
         break;
       case 'gust':
         this.gustUntilMs = Date.now() + 8000;

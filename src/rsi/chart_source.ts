@@ -772,7 +772,17 @@ function planWaterRoute(polys: ChartObstaclePoly[], seed: number): { start: { no
     let minC = Infinity;
     for (let k = 0; k < simp.length; k++) minC = Math.min(minC, minLandClearance(simp[k], polys, true));
     for (let k = 1; k < simp.length; k++) minC = Math.min(minC, segmentClearance(simp[k - 1], simp[k], polys, 15));
-    const score = minC * 3 + Math.min(len, 2000) * 0.02 - Math.abs(simp.length - 5) * 15;
+    // Seagoing route quality: penalize abrupt sharp turns (>55 deg) and short dashed legs (<180 m)
+    let turnPenalty = 0, shortLegPenalty = 0;
+    for (let k = 1; k < simp.length - 1; k++) {
+      const h1 = Math.atan2(simp[k].east_m - simp[k - 1].east_m, simp[k].north_m - simp[k - 1].north_m);
+      const h2 = Math.atan2(simp[k + 1].east_m - simp[k].east_m, simp[k + 1].north_m - simp[k].north_m);
+      const turnDeg = Math.abs(((h2 - h1 + Math.PI * 3) % (Math.PI * 2)) - Math.PI) * 180 / Math.PI;
+      turnPenalty += Math.max(0, turnDeg - 55) * 1.2;
+      const legL = distPts(simp[k], simp[k + 1]);
+      shortLegPenalty += Math.max(0, 180 - legL) * 0.25;
+    }
+    const score = minC * 3 + Math.min(len, 2000) * 0.02 - Math.abs(simp.length - 5) * 15 - turnPenalty - shortLegPenalty;
     if (!bestRoute || score > bestRoute.score) bestRoute = { path: simp, len, score };
   }
   if (!bestRoute) {
@@ -805,6 +815,180 @@ function planWaterRoute(polys: ChartObstaclePoly[], seed: number): { start: { no
     lengthM: Number(bestRoute.len.toFixed(0)),
     minClearanceM: Number(minLandClearance(p0, polys, true).toFixed(1)),
   };
+}
+
+/** Reusable grid A* water path between two arbitrary local NED points, with LOS simplification. */
+export function findWaterPathAstar(
+  polys: ChartObstaclePoly[],
+  from: { north_m: number; east_m: number },
+  to: { north_m: number; east_m: number },
+  minClearM = 60,
+): Array<{ north_m: number; east_m: number }> | null {
+  const straightDist = Math.hypot(to.north_m - from.north_m, to.east_m - from.east_m);
+  const cell = 30;
+  const half = Math.min(3600, Math.max(1100, straightDist * 0.5 + 650));
+  const R = Math.ceil(half / cell) * cell;
+  const cx = (from.north_m + to.north_m) * 0.5, cy = (from.east_m + to.east_m) * 0.5;
+  const N = Math.floor((2 * R) / cell) + 1;
+  const toXY = (ix: number, iy: number) => ({ north_m: cx - R + ix * cell, east_m: cy - R + iy * cell });
+  const pass = new Uint8Array(N * N);
+  for (let ix = 0; ix < N; ix++) {
+    for (let iy = 0; iy < N; iy++) {
+      const p = toXY(ix, iy);
+      if (minLandClearance(p, polys, true) < minClearM) continue;
+      let shoal = false;
+      for (const poly of polys) {
+        if (poly.chart_kind !== 'shoal') continue;
+        if (pointInPolygon(p, poly.vertices) || distanceToPolygon(p, poly.vertices) < 40) { shoal = true; break; }
+      }
+      pass[ix * N + iy] = shoal ? 0 : 1;
+    }
+  }
+  const nearestPassable = (pt: { north_m: number; east_m: number }) => {
+    const ix0 = Math.max(1, Math.min(N - 2, Math.round((pt.north_m - (cx - R)) / cell)));
+    const iy0 = Math.max(1, Math.min(N - 2, Math.round((pt.east_m - (cy - R)) / cell)));
+    if (pass[ix0 * N + iy0]) return { ix: ix0, iy: iy0 };
+    for (let rad = 1; rad <= 12; rad++) {
+      for (let dx = -rad; dx <= rad; dx++) for (let dy = -rad; dy <= rad; dy++) {
+        const nx = ix0 + dx, ny = iy0 + dy;
+        if (nx < 1 || ny < 1 || nx >= N - 1 || ny >= N - 1) continue;
+        if (pass[nx * N + ny]) return { ix: nx, iy: ny };
+      }
+    }
+    return null;
+  };
+  const s = nearestPassable(from), g = nearestPassable(to);
+  if (!s || !g) return null;
+  const total = N * N;
+  const gScore = new Float64Array(total).fill(Infinity);
+  const came = new Int32Array(total).fill(-1);
+  const closed = new Uint8Array(total);
+  const startId = s.ix * N + s.iy, goalId = g.ix * N + g.iy;
+  gScore[startId] = 0;
+  const heap = new MinHeap();
+  const h = (ax: number, ay: number, bx: number, by: number) => Math.hypot(ax - bx, ay - by) * cell;
+  heap.push([h(s.ix, s.iy, g.ix, g.iy), startId]);
+  const dirs = [[-1, 0, 1], [1, 0, 1], [0, -1, 1], [0, 1, 1], [-1, -1, 1.4142], [-1, 1, 1.4142], [1, -1, 1.4142], [1, 1, 1.4142]];
+  while (heap.a.length) {
+    const cur = heap.pop()!;
+    const id = cur[1];
+    if (closed[id]) continue;
+    if (id === goalId) {
+      const raw: Array<{ north_m: number; east_m: number }> = [];
+      let k = id;
+      while (k >= 0) { raw.push(toXY(Math.floor(k / N), k % N)); k = came[k]; }
+      raw.reverse();
+      raw[0] = { ...from }; raw[raw.length - 1] = { ...to };
+      const simp: Array<{ north_m: number; east_m: number }> = [raw[0]];
+      let i = 0;
+      while (i < raw.length - 1) {
+        let j = raw.length - 1;
+        for (; j > i + 1; j--) if (segmentClearance(raw[i], raw[j], polys, 14) >= minClearM) break;
+        simp.push(raw[j]); i = j;
+      }
+      return simp;
+    }
+    closed[id] = 1;
+    const ix = Math.floor(id / N), iy = id % N;
+    for (const [dx, dy, w] of dirs) {
+      const nx = ix + dx, ny = iy + dy;
+      if (nx < 1 || ny < 1 || nx >= N - 1 || ny >= N - 1) continue;
+      const nid = nx * N + ny;
+      if (!pass[nid] || closed[nid]) continue;
+      const ng = gScore[id] + w * cell;
+      if (ng < gScore[nid]) { gScore[nid] = ng; came[nid] = id; heap.push([ng + h(nx, ny, g.ix, g.iy), nid]); }
+    }
+  }
+  return null;
+}
+
+/** Per-leg recommended cruise speed profile (m/s) derived from minimum corridor land clearance. */
+export function computeLegSpeedProfile(
+  fromPos: { north_m: number; east_m: number },
+  waypoints: Array<{ north_m: number; east_m: number }>,
+  polys: ChartObstaclePoly[],
+): number[] {
+  const out: number[] = [];
+  for (let i = 0; i < waypoints.length; i++) {
+    const a = i === 0 ? fromPos : waypoints[i - 1];
+    const b = waypoints[i];
+    let minC = 9999;
+    const L = distPts(a, b);
+    const steps = Math.max(2, Math.ceil(L / 35));
+    for (let s = 0; s <= steps; s++) {
+      const t = s / steps;
+      const p = { north_m: a.north_m + (b.north_m - a.north_m) * t, east_m: a.east_m + (b.east_m - a.east_m) * t };
+      minC = Math.min(minC, minLandClearance(p, polys, true));
+    }
+    out.push(minC >= 180 ? 4.4 : minC >= 135 ? 3.8 : minC >= 100 ? 3.2 : 2.6);
+  }
+  return out;
+}
+
+/**
+ * Safe round-trip continuation route (replaces naive reverse() U-turn):
+ * inserts a deep-water turn entry point and verifies/re-routes every leg so no leg cuts across land.
+ */
+export function planContinuationRoute(
+  fromPos: { north_m: number; east_m: number },
+  prevWaypoints: Array<{ north_m: number; east_m: number }>,
+  originStart: { north_m: number; east_m: number },
+  polys: ChartObstaclePoly[],
+  seed = 1,
+): { waypoints: Array<{ north_m: number; east_m: number }>; lengthM: number; minClearanceM: number } {
+  // 1. Deep-water curved turn entry point (~150m away), heading roughly toward return corridor
+  const retFirst = [...prevWaypoints].reverse().find((w) => distPts(fromPos, w) > 120) ?? originStart;
+  const desiredBrg = Math.atan2(retFirst.east_m - fromPos.east_m, retFirst.north_m - fromPos.north_m);
+  let bestTurn = { north_m: fromPos.north_m + Math.cos(desiredBrg) * 150, east_m: fromPos.east_m + Math.sin(desiredBrg) * 150 };
+  let bestScore = -1e9;
+  for (let k = 0; k < 24; k++) {
+    const ang = desiredBrg + (k / 24) * Math.PI * 2;
+    for (const rad of [140, 180, 230]) {
+      const p = { north_m: fromPos.north_m + Math.cos(ang) * rad, east_m: fromPos.east_m + Math.sin(ang) * rad };
+      if (minLandClearance(p, polys, true) < 85) continue;
+      if (segmentClearance(fromPos, p, polys, 14) < 70) continue;
+      const align = Math.cos(Math.atan2(p.east_m - fromPos.east_m, p.north_m - fromPos.north_m) - desiredBrg);
+      const sc = minLandClearance(p, polys, true) * 2 + align * 60 - rad * 0.05;
+      if (sc > bestScore) { bestScore = sc; bestTurn = p; }
+    }
+  }
+
+  const rawAnchors = [bestTurn, ...prevWaypoints.slice(0, -1).reverse(), originStart];
+  const anchors: Array<{ north_m: number; east_m: number }> = [];
+  let prevA = fromPos;
+  for (const a of rawAnchors) {
+    if (distPts(prevA, a) < 80) continue;
+    anchors.push(a);
+    prevA = a;
+  }
+  if (!anchors.length || distPts(anchors[anchors.length - 1], originStart) > 30) anchors.push({ ...originStart });
+
+  // 2. Connect anchors with land-clear legs (A* fallback when straight segment is blocked)
+  const assembled: Array<{ north_m: number; east_m: number }> = [];
+  let cur = fromPos;
+  for (const a of anchors) {
+    if (distPts(cur, a) < 60) continue;
+    if (segmentClearance(cur, a, polys, 14) >= 65) {
+      assembled.push(a); cur = a; continue;
+    }
+    const via = findWaterPathAstar(polys, cur, a, 60);
+    if (via && via.length >= 2) {
+      for (const p of via.slice(1)) assembled.push({ north_m: Number(p.north_m.toFixed(1)), east_m: Number(p.east_m.toFixed(1)) });
+      cur = assembled[assembled.length - 1];
+    }
+  }
+  // Final verification filter: drop any point that creates an unsafe leg
+  const clean: Array<{ north_m: number; east_m: number }> = [];
+  let lastP = fromPos;
+  for (const p of assembled) {
+    if (distPts(lastP, p) < 60) continue;
+    if (segmentClearance(lastP, p, polys, 14) >= 60 || clean.length === 0) { clean.push(p); lastP = p; }
+  }
+  if (!clean.length) clean.push({ north_m: originStart.north_m, east_m: originStart.east_m });
+  let lengthM = 0, minClearM = Infinity;
+  let lp = fromPos;
+  for (const p of clean) { lengthM += distPts(lp, p); minClearM = Math.min(minClearM, segmentClearance(lp, p, polys, 14)); lp = p; }
+  return { waypoints: clean, lengthM: Number(lengthM.toFixed(0)), minClearanceM: Number(minClearM.toFixed(1)) };
 }
 
 export function getCuratedBundleById(id: string): CuratedChartBundle | undefined {
@@ -892,6 +1076,7 @@ export function buildRealChartScenario(bundle: CuratedChartBundle, seed = 202612
       source: bundle.source, attribution: bundle.attribution, fetched_at: bundle.fetched_at,
       land_poly_count: landPolys.length, seamark_count: seamarks.length, seamarks,
       route_length_m: route.lengthM, route_seed: seed, synthetic_traffic_count: targets.length,
+      leg_speed_profile_ms: computeLegSpeedProfile(route.start, route.waypoints, landPolys),
     },
   } as any;
 }
