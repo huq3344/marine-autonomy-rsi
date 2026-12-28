@@ -235,7 +235,38 @@ try {
   assert.equal(f.meta.hazard_injection.enabled, true);
   ok('8. next_random in chart mode switches area (Singapore) with fresh hazard engine', `spec=${live.spec.id}`);
 
-  console.log(`\nLIVE3D CHART HAZARD E2E TEST PASSED (${results.length}/8)`);
+  // 9. AI random voyage planning command: plan_voyage changes area/scale/seed, returns multi-waypoint named plan & legs
+  const seedBefore = live.spec.chart_meta.voyage_plan.seed;
+  live.handleControl({ type: 'plan_voyage', chartAreaId: 'hongkong_west', voyageScale: 'long', preferSeamarks: true });
+  for (let i = 0; i < 120 && !(live.spec?.chart_meta?.area_id === 'hongkong_west' && live.spec?.chart_meta?.voyage_plan?.scale === 'long'); i++) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  await advance(3);
+  f = lastFrame();
+  const vp = f.meta.voyage_plan;
+  assert(vp && typeof vp === 'object', 'meta.voyage_plan present after plan_voyage');
+  assert.equal(vp.scale, 'long');
+  assert.equal(f.meta.chart_area_id, 'hongkong_west');
+  assert.equal(f.meta.voyage_scale, 'long');
+  assert.equal(f.meta.prefer_seamarks, true);
+  assert.notEqual(vp.seed, seedBefore, 'plan_voyage picks a fresh random seed');
+  assert(vp.waypoint_names.length >= 3, `long voyage has multi-waypoints (${vp.waypoint_names.length})`);
+  assert(vp.legs.length === vp.waypoint_names.length, 'legs align with waypoint_names');
+  assert(vp.total_distance_km >= 1.5 && vp.min_clearance_m >= 56, `voyage metrics valid (${vp.total_distance_km}km, clear ${vp.min_clearance_m}m)`);
+  assert(vp.legs.every((l) => l.cruise_speed_ms >= 2.4 && l.cruise_speed_ms <= 4.6 && l.distance_m > 0), 'leg speeds/distances valid');
+  const seedLong = vp.seed;
+  live.handleControl({ type: 'plan_voyage', voyageScale: 'short', preferSeamarks: false });
+  for (let i = 0; i < 120 && !(live.spec?.chart_meta?.voyage_plan?.scale === 'short' && live.spec?.chart_meta?.prefer_seamarks === false); i++) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  await advance(3);
+  f = lastFrame();
+  assert.equal(f.meta.voyage_plan.scale, 'short');
+  assert.equal(f.meta.prefer_seamarks, false);
+  assert.notEqual(f.meta.voyage_plan.seed, seedLong, 're-plan advances seed');
+  ok('9. plan_voyage AI real-chart planner updates scale/seed/legs and broadcasts voyage_plan', `${vp.origin_name} -> ${vp.dest_name}, ${vp.total_distance_km}km, ${vp.waypoint_names.length + 1}pts`);
+
+  console.log(`\nLIVE3D CHART HAZARD E2E TEST PASSED (${results.length}/9)`);
 } finally {
   globalThis.setInterval = realSetInterval;
   globalThis.clearInterval = realClearInterval;

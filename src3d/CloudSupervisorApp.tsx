@@ -103,6 +103,14 @@ interface MetaInfo {
     templates?: Array<{ id: string; name: string; kind: string; description: string }>;
     last_manual_result?: { ok: boolean; reason?: string; name?: string; at_sim_s?: number } | null;
   };
+  voyage_plan?: {
+    seed: number; scale: string; origin_name: string; dest_name: string; origin_label: string;
+    waypoint_names: string[]; total_distance_km: number; eta_min: number; min_clearance_m: number;
+    via_seamarks_count: number;
+    legs: Array<{ index: number; from_name: string; to_name: string; distance_m: number; cruise_speed_ms: number; min_clearance_m: number }>;
+    planner: string;
+  } | null;
+  voyage_scale?: string; prefer_seamarks?: boolean;
   use_latest_champion?: boolean; viewers?: number;
   applied_gene?: Record<string, number | string>;
   champion_gene?: Record<string, number | string>;
@@ -202,6 +210,10 @@ export function CloudSupervisorApp() {
   const [injIntensity, setInjIntensity] = useState<number>(0.55);
   const [liveIntensity, setLiveIntensity] = useState<number>(0.55);
   useEffect(() => { if (typeof meta?.intensity === 'number') setLiveIntensity(meta.intensity); }, [meta?.intensity]);
+  const [voyageScaleSel, setVoyageScaleSel] = useState<'short' | 'normal' | 'long'>('normal');
+  const [preferSeamarksSel, setPreferSeamarksSel] = useState<boolean>(true);
+  useEffect(() => { const vs = meta?.voyage_scale; if (vs === 'short' || vs === 'normal' || vs === 'long') setVoyageScaleSel(vs); }, [meta?.voyage_scale]);
+  useEffect(() => { if (typeof meta?.prefer_seamarks === 'boolean') setPreferSeamarksSel(meta.prefer_seamarks); }, [meta?.prefer_seamarks]);
   const [copied, setCopied] = useState(false);
   const [showGenes, setShowGenes] = useState(true);
   const [conn, setConn] = useState<'connecting' | 'open' | 'closed'>('connecting');
@@ -521,6 +533,41 @@ export function CloudSupervisorApp() {
         </div>
       </div>
 
+      {/* AI 真实海图航次规划：随机抽取真实灯浮/锚地作为起讫与途经节点，自动生成多航点航次 */}
+      {meta?.mode === 'chart' && (
+        <div data-testid="ai-voyage-planner-bar" className="shrink-0 border-b border-cyan-800/40 bg-[#0A1624] px-3 py-2 flex flex-wrap items-center gap-2 text-[11px]">
+          <span className="text-cyan-300 font-semibold">🧭 AI 真实海图航次规划</span>
+          <button
+            data-testid="ai-plan-voyage"
+            onClick={() => {
+              send({ type: 'plan_voyage', chartAreaId: meta.chart_area_id, voyageScale: voyageScaleSel, preferSeamarks: preferSeamarksSel, intensity: liveIntensity });
+              if (viewMode === 'twin3d' || viewMode === 'chart') switchView('open_split');
+            }}
+            className="px-3 py-1 rounded bg-gradient-to-r from-cyan-600 to-blue-600 text-white font-semibold cursor-pointer hover:brightness-110"
+            title="在当前真实海图上随机抽取真实灯浮/锚地作为起讫点与途经点，自动规划多航点航次（A* 绕岛、净距校验、分航段航速与 ETA）"
+          >⚡ AI 随机规划航次</button>
+          <label className="flex items-center gap-1 text-slate-300">
+            航程
+            <select
+              data-testid="voyage-scale-select"
+              value={voyageScaleSel}
+              onChange={(e) => setVoyageScaleSel(e.target.value as 'short' | 'normal' | 'long')}
+              className="bg-[#08101E] border border-slate-700 rounded px-2 py-1 text-slate-100 text-[11px]"
+              title="选择 AI 航次规划的目标航程规模"
+            >
+              <option value="short">短程（约 0.7–1.9 km）</option>
+              <option value="normal">适中（约 1.5–3.5 km）</option>
+              <option value="long">较长（约 2.8–5.2 km）</option>
+            </select>
+          </label>
+          <label className="flex items-center gap-1.5 cursor-pointer text-slate-200" title="优先以 OpenSeaMap 真实命名的灯浮、灯塔、锚地作为起讫与途经节点">
+            <input type="checkbox" data-testid="prefer-seamarks" checked={preferSeamarksSel} onChange={(e) => setPreferSeamarksSel(e.target.checked)} className="accent-cyan-500" />
+            优先串接真实灯浮/锚地
+          </label>
+          <span className="text-[10px] text-slate-400">每次点击换随机种子重新规划 · 当前海区 {meta.chart_area_id}</span>
+        </div>
+      )}
+
       {/* 真实海图航行中动态危险紧迫局面注入与航次控制（Phase 1） */}
       {meta?.mode === 'chart' && (
         <div data-testid="chart-hazard-bar" className="shrink-0 border-b border-amber-800/40 bg-[#111827] px-3 py-2 flex flex-wrap items-center gap-2 text-[11px]">
@@ -803,6 +850,56 @@ export function CloudSupervisorApp() {
         <aside className="w-[360px] shrink-0 border-l border-[#1E293B] bg-[#0A0F1A] overflow-y-auto p-3 space-y-3">
           {meta && rust && (
             <>
+              {meta.mode === 'chart' && meta.voyage_plan && (() => {
+                const vp = meta.voyage_plan!;
+                const scaleLabel = vp.scale === 'short' ? '短程' : vp.scale === 'long' ? '较长' : '适中';
+                return (
+                  <section data-testid="voyage-plan-card" className="rounded border border-cyan-500/40 bg-[#081826] p-3 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-cyan-200">AI 航次计划（真实海图规划）</span>
+                      <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-cyan-950 text-cyan-300 border border-cyan-700/60">{scaleLabel} · seed {vp.seed}</span>
+                    </div>
+                    <div className="text-[12px] font-semibold text-white leading-snug break-words" data-testid="voyage-plan-route">
+                      {vp.origin_name} <span className="text-cyan-400">→</span> {vp.dest_name}
+                    </div>
+                    <div className="grid grid-cols-2 gap-1.5 text-[11px] font-mono">
+                      <div className="bg-[#071216] p-2 rounded border border-slate-800">
+                        <div className="text-slate-400 text-[10px]">总航程</div>
+                        <div className="text-cyan-200 font-bold text-sm" data-testid="voyage-plan-distance">{vp.total_distance_km.toFixed(2)} km</div>
+                      </div>
+                      <div className="bg-[#071216] p-2 rounded border border-slate-800">
+                        <div className="text-slate-400 text-[10px]">预计航时 ETA</div>
+                        <div className="text-emerald-200 font-bold text-sm">{vp.eta_min.toFixed(1)} min</div>
+                      </div>
+                      <div className="bg-[#071216] p-2 rounded border border-slate-800">
+                        <div className="text-slate-400 text-[10px]">最小陆地净距</div>
+                        <div className={`font-bold text-sm ${vp.min_clearance_m >= 80 ? 'text-emerald-300' : 'text-amber-300'}`}>{vp.min_clearance_m.toFixed(1)} m</div>
+                      </div>
+                      <div className="bg-[#071216] p-2 rounded border border-slate-800">
+                        <div className="text-slate-400 text-[10px]">航点 / 真实航标节点</div>
+                        <div className="text-slate-100 font-bold text-sm">{vp.waypoint_names.length + 1} 点 / {vp.via_seamarks_count} 标</div>
+                      </div>
+                    </div>
+                    <div className="text-[10px] font-mono text-slate-400">起航点：<span className="text-cyan-200">{vp.origin_label}</span></div>
+                    <div className="max-h-40 overflow-y-auto space-y-1 pt-1 border-t border-slate-800/80">
+                      {vp.legs.map((leg) => (
+                        <div key={leg.index} className="text-[10px] font-mono px-2 py-1 rounded bg-[#071216]/80">
+                          <div className="flex justify-between gap-2">
+                            <span className="text-slate-200 truncate" title={`${leg.from_name} → ${leg.to_name}`}>L{leg.index} {leg.to_name}</span>
+                            <span className="text-cyan-300 shrink-0">{leg.distance_m} m</span>
+                          </div>
+                          <div className="text-slate-500 flex justify-between">
+                            <span>航速 {leg.cruise_speed_ms} m/s</span>
+                            <span>净距 {leg.min_clearance_m.toFixed(0)} m</span>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                    <div className="text-[10px] text-slate-500 leading-snug">规划器：{vp.planner}</div>
+                  </section>
+                );
+              })()}
+
               {meta.voyage && snapshot && (() => {
                 const v = meta.voyage!;
                 const ownHdgDeg = (((snapshot.ownship.heading_rad * 180 / Math.PI) % 360) + 360) % 360;

@@ -23,7 +23,7 @@ import { WasmBridge } from './rsi/evaluator.ts';
 import { RawPlotGenerator, DEFAULT_PERCEPTION } from './rsi/raw_perception.ts';
 import {
   CURATED_CHARTS, buildRealChartScenario, getCuratedBundleById,
-  minLandClearance, resolveSolidGrounding, planContinuationRoute, computeLegSpeedProfile, type ChartObstaclePoly,
+  minLandClearance, resolveSolidGrounding, planContinuationRoute, computeLegSpeedProfile, type ChartObstaclePoly, type VoyageScale,
 } from './rsi/chart_source.ts';
 import { ChartHazardEngine, HAZARD_TEMPLATES, type TriggerResult } from './rsi/chart_hazard_injector.ts';
 import { PelyrPoller, type LiveAisProjected } from './rsi/ais_live.ts';
@@ -121,6 +121,8 @@ export class Live3D {
   private perceptionMode: 'off' | 'raw_plots' | 'nmea' = 'raw_plots';
   private chartMode = true;
   private chartAreaId = 'zhoushan';
+  private voyageScale: VoyageScale = 'normal';
+  private preferSeamarks = true;
   private chartRouteCounter = 0;
   private aisProvider: 'off' | 'pelyr' = 'pelyr';
   private aisApiKey = '';
@@ -183,6 +185,8 @@ export class Live3D {
         this.chartMode = typeof saved.chartMode === 'boolean' ? saved.chartMode : true;
         if (this.chartMode && this.mode !== 'usv30') this.mode = 'chart';
         this.chartAreaId = getCuratedBundleById(saved.chartAreaId)?.id ?? saved.chartAreaId ?? 'zhoushan';
+        this.voyageScale = saved.voyageScale === 'short' || saved.voyageScale === 'long' ? saved.voyageScale : 'normal';
+        this.preferSeamarks = typeof saved.preferSeamarks === 'boolean' ? saved.preferSeamarks : true;
         if (!getCuratedBundleById(this.chartAreaId)) this.chartAreaId = 'zhoushan';
         if (saved.aisConfig) {
           this.aisProvider = saved.aisConfig.provider === 'off' ? 'off' : 'pelyr';
@@ -219,6 +223,7 @@ export class Live3D {
         familyFilter: this.familyFilter, faultFilter: this.faultFilter, intensity: this.intensity,
         perceptionMode: this.perceptionMode,
         chartMode: this.chartMode, chartAreaId: this.chartAreaId,
+        voyageScale: this.voyageScale, preferSeamarks: this.preferSeamarks,
         landGuardEnabled: this.landGuardEnabled, chartHazardEnabled: this.chartHazardEnabled,
         aisConfig: { provider: this.aisProvider, apiKey: this.aisApiKey, bboxRadiusKm: this.aisBboxRadiusKm },
         resultsLog: this.resultsLog.slice(0, 30), sessionStats: this.sessionStats,
@@ -280,12 +285,14 @@ export class Live3D {
     return sc;
   }
 
-  private loadChartScenario(areaId: string): Promise<void> {
+  private loadChartScenario(areaId: string, opts?: { voyageScale?: VoyageScale; preferSeamarks?: boolean }): Promise<void> {
     const bundle = getCuratedBundleById(areaId) || CURATED_CHARTS[0];
     this.chartAreaId = bundle.id;
+    if (opts?.voyageScale) this.voyageScale = opts.voyageScale;
+    if (typeof opts?.preferSeamarks === 'boolean') this.preferSeamarks = opts.preferSeamarks;
     this.chartRouteCounter += 1;
     const seed = 20260000 + ((this.chartRouteCounter * 7919 + 137) % 780000);
-    const sc = buildRealChartScenario(bundle, seed, { simTraffic: true });
+    const sc = buildRealChartScenario(bundle, seed, { simTraffic: true, voyageScale: this.voyageScale, preferSeamarks: this.preferSeamarks });
     this.mode = 'chart';
     this.chartMode = true;
     return this.loadScenario(sc, true);
@@ -680,6 +687,9 @@ export class Live3D {
           ? { ...this.hazardEngine.stats(state.sim_time_s, this.chartHazardEnabled), last_manual_result: this.lastManualHazardResult, templates: HAZARD_TEMPLATES }
           : { enabled: this.chartHazardEnabled, intensity: this.intensity, injected_total: 0, rejected_total: 0, next_auto_in_s: null, active_events: [], recent_events: [], templates: HAZARD_TEMPLATES, last_manual_result: this.lastManualHazardResult },
         chart_area_id: this.chartAreaId,
+        voyage_plan: this.spec?.chart_meta?.voyage_plan ?? null,
+        voyage_scale: this.voyageScale,
+        prefer_seamarks: this.preferSeamarks,
         chart_areas: CURATED_CHARTS.map((b) => ({ id: b.id, name: b.name, description: b.description, center: b.center })),
         ais_live: { ...aisStatus, min_real_ais_range_m: minRealAisRange === Infinity ? null : Number(minRealAisRange.toFixed(1)) },
       },
@@ -1118,8 +1128,10 @@ export class Live3D {
           if (typeof msg.chartAreaId === 'string' && getCuratedBundleById(msg.chartAreaId)) this.chartAreaId = msg.chartAreaId;
           if (typeof msg.intensity === 'number') this.intensity = Math.max(0, Math.min(1, msg.intensity));
           if (typeof msg.hazardInjection === 'boolean') this.chartHazardEnabled = msg.hazardInjection;
+          if (msg.voyageScale === 'short' || msg.voyageScale === 'normal' || msg.voyageScale === 'long') this.voyageScale = msg.voyageScale;
+          if (typeof msg.preferSeamarks === 'boolean') this.preferSeamarks = msg.preferSeamarks;
           void this.persistControl();
-          void this.loadChartScenario(this.chartAreaId);
+          void this.loadChartScenario(this.chartAreaId, { voyageScale: this.voyageScale, preferSeamarks: this.preferSeamarks });
           break;
         }
         if (typeof msg.family === 'string') this.familyFilter = msg.family;
@@ -1127,6 +1139,18 @@ export class Live3D {
         if (typeof msg.intensity === 'number') this.intensity = Math.max(0, Math.min(1, msg.intensity));
         void this.loadNextAiScenario('manual_next');
         break;
+      case 'plan_voyage': {
+        if (typeof msg.chartAreaId === 'string' && getCuratedBundleById(msg.chartAreaId)) this.chartAreaId = msg.chartAreaId;
+        if (msg.voyageScale === 'short' || msg.voyageScale === 'normal' || msg.voyageScale === 'long') this.voyageScale = msg.voyageScale;
+        if (typeof msg.preferSeamarks === 'boolean') this.preferSeamarks = msg.preferSeamarks;
+        if (typeof msg.intensity === 'number') this.intensity = Math.max(0, Math.min(1, msg.intensity));
+        if (this.paused) this.paused = false;
+        this.mode = 'chart';
+        this.chartMode = true;
+        void this.persistControl();
+        void this.loadChartScenario(this.chartAreaId, { voyageScale: this.voyageScale, preferSeamarks: this.preferSeamarks });
+        break;
+      }
       case 'set_live_options':
         if (typeof msg.chartHazardEnabled === 'boolean') this.chartHazardEnabled = msg.chartHazardEnabled;
         if (typeof msg.landGuardEnabled === 'boolean') this.landGuardEnabled = msg.landGuardEnabled;

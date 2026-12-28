@@ -996,11 +996,432 @@ export function getCuratedBundleById(id: string): CuratedChartBundle | undefined
 }
 
 /** Build a real-chart scenario whose geometry matches OpenSeaMap tiles 1:1. */
-export function buildRealChartScenario(bundle: CuratedChartBundle, seed = 20261228, opts?: { simTraffic?: boolean }) {
+export type VoyageScale = 'short' | 'normal' | 'long';
+
+export interface VoyagePlanLeg {
+  index: number; from_name: string; to_name: string;
+  distance_m: number; cruise_speed_ms: number; min_clearance_m: number;
+}
+
+export interface AiVoyagePlanInfo {
+  seed: number; scale: VoyageScale;
+  origin_name: string; dest_name: string; origin_label: string;
+  waypoint_names: string[];
+  total_distance_km: number; eta_min: number; min_clearance_m: number;
+  via_seamarks_count: number; legs: VoyagePlanLeg[];
+  planner: string;
+}
+
+interface VoyageNode { pt: { north_m: number; east_m: number }; name: string; isSeamark: boolean }
+
+// Cache passability grid per polygon array (arrays come from cached polygonizeChartBundle, so identity is stable).
+const voyageGridCache = new WeakMap<object, { n: number; half: number; cell: number; pass: Uint8Array }>();
+function getVoyageGrid(
+  polys: ChartObstaclePoly[],
+  n: number, half: number, cell: number,
+  isDeepWater: (p: { north_m: number; east_m: number }, minSolid: number) => boolean,
+): Uint8Array {
+  const hit = voyageGridCache.get(polys);
+  if (hit && hit.n === n && hit.half === half && hit.cell === cell) return hit.pass;
+  const pass = new Uint8Array(n * n);
+  for (let ix = 0; ix < n; ix++) for (let iy = 0; iy < n; iy++) {
+    pass[ix * n + iy] = isDeepWater({ north_m: -half + ix * cell, east_m: -half + iy * cell }, 85) ? 1 : 0;
+  }
+  voyageGridCache.set(polys, { n, half, cell, pass });
+  return pass;
+}
+
+const chartGeoCache = new Map<string, { radiusM: number; landPolys: ChartObstaclePoly[]; seamarks: ChartSeamarkLocal[] }>();
+function cachedPolygonizeChartBundle(bundle: CuratedChartBundle, radiusM: number) {
+  const key = `${bundle.id}:${radiusM}`;
+  let g = chartGeoCache.get(key);
+  if (!g) {
+    g = polygonizeChartBundle(bundle, radiusM);
+    chartGeoCache.set(key, g);
+  }
+  return g;
+}
+
+/**
+ * AI random real-chart voyage planner:
+ * picks origin/destination and 1–5 intermediate voyage nodes (preferring real named OpenSeaMap seamarks
+ * such as lighthouses/buoys/anchorages) and plans each leg on the water grid via A* with solid-land
+ * clearance >= 62 m, LOS simplification, leg speed profile and ETA. Deterministic by seed; bounded A* budget.
+ */
+export function planAiVoyagePlan(
+  polys: ChartObstaclePoly[],
+  seamarks: ChartSeamarkLocal[],
+  seed: number,
+  opts?: { scale?: VoyageScale; preferSeamarks?: boolean },
+): {
+  start: { north_m: number; east_m: number; heading_rad: number };
+  waypoints: Array<{ north_m: number; east_m: number }>;
+  lengthM: number; minClearanceM: number; speedProfile: number[]; plan: AiVoyagePlanInfo;
+} | null {
+  const scale: VoyageScale = opts?.scale ?? 'normal';
+  const preferSeamarks = opts?.preferSeamarks ?? true;
+  let s = (seed * 2654435761) >>> 0 || 987654321;
+  const rnd = () => { s = (s + 0x6D2B79F5) >>> 0; let t = s; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+
+  const isDeepWater = (p: { north_m: number; east_m: number }, minSolid: number) => {
+    if (minLandClearance(p, polys, true) < minSolid) return false;
+    for (const poly of polys) {
+      if (poly.chart_kind !== 'shoal') continue;
+      if (pointInPolygon(p, poly.vertices) || distanceToPolygon(p, poly.vertices) < 45) return false;
+    }
+    return true;
+  };
+  // Keep all voyage nodes inside the 3D chart overlay extent (±2500 m) and the planner grid (±2400 m).
+  const MAX_NODE_R = 2450;
+  const safePointNear = (p: { north_m: number; east_m: number }, minSolid = 85) => {
+    if (Math.hypot(p.north_m, p.east_m) <= MAX_NODE_R && isDeepWater(p, minSolid)) return { north_m: Number(p.north_m.toFixed(1)), east_m: Number(p.east_m.toFixed(1)) };
+    let best: { north_m: number; east_m: number } | null = null, bestC = minSolid - 1;
+    for (let a = 0; a < 16; a++) {
+      const th = (a / 16) * Math.PI * 2;
+      for (const rad of [60, 110, 165, 220]) {
+        const cand = { north_m: p.north_m + Math.cos(th) * rad, east_m: p.east_m + Math.sin(th) * rad };
+        if (Math.hypot(cand.north_m, cand.east_m) > MAX_NODE_R) continue;
+        const c = minLandClearance(cand, polys, true);
+        if (c >= bestC && isDeepWater(cand, minSolid)) { best = cand; bestC = c; }
+      }
+    }
+    return best ? { north_m: Number(best.north_m.toFixed(1)), east_m: Number(best.east_m.toFixed(1)) } : null;
+  };
+
+  const seamarkNodes: VoyageNode[] = [];
+  for (const sm of seamarks) {
+    const nm = (sm.name || '').trim();
+    if (!nm) continue;
+    const sp = safePointNear({ north_m: sm.north_m, east_m: sm.east_m }, 120);
+    if (!sp) continue;
+    if (seamarkNodes.some((n) => distPts(n.pt, sp) < 150 || n.name === nm)) continue;
+    seamarkNodes.push({ pt: sp, name: nm, isSeamark: true });
+  }
+  const waterNodes: VoyageNode[] = [];
+  for (let i = 0; i < 160 && waterNodes.length < 64; i++) {
+    const r = Math.sqrt(rnd()) * 2250, th = rnd() * Math.PI * 2;
+    const p = { north_m: Math.cos(th) * r, east_m: Math.sin(th) * r };
+    if (isDeepWater(p, 95) && !waterNodes.some((n) => distPts(n.pt, p) < 260)) {
+      waterNodes.push({ pt: { north_m: Number(p.north_m.toFixed(1)), east_m: Number(p.east_m.toFixed(1)) }, name: '深水航道点', isSeamark: false });
+    }
+  }
+  if (waterNodes.length < 4) return null;
+
+  const cfgByScale = {
+    short: { viaRange: [1, 2] as [number, number], minTotal: 900, maxTotal: 1900, targetLen: 1350, hopTarget: 650, desiredWps: 4 },
+    normal: { viaRange: [2, 4] as [number, number], minTotal: 1650, maxTotal: 3500, targetLen: 2500, hopTarget: 760, desiredWps: 6 },
+    long: { viaRange: [3, 5] as [number, number], minTotal: 2800, maxTotal: 5200, targetLen: 4000, hopTarget: 880, desiredWps: 8 },
+  };
+  const cfg = cfgByScale[scale] || cfgByScale.normal;
+  const wPick = (arr: VoyageNode[], exclude: VoyageNode[]) => {
+    const avail = arr.filter((n) => !exclude.some((e) => e.pt === n.pt));
+    if (!avail.length) return null;
+    let sum = 0;
+    for (const n of avail) sum += n.isSeamark ? (preferSeamarks ? 5 : 1.1) : 1;
+    let r = rnd() * sum;
+    for (const n of avail) { r -= n.isSeamark ? (preferSeamarks ? 5 : 1.1) : 1; if (r <= 0) return n; }
+    return avail[avail.length - 1];
+  };
+
+  // Precompute ONE shared passability grid for all A* + grid-line LOS checks in this voyage plan (fast, bounded CPU).
+  // Cached per chart polygon set so repeated AI voyage re-plans in the same DO isolate skip the polygon scan.
+  const G_CELL = 45, G_HALF = 2500, G_N = Math.floor((2 * G_HALF) / G_CELL) + 1;
+  const gPass = getVoyageGrid(polys, G_N, G_HALF, G_CELL, isDeepWater);
+  const gSnap = (p: { north_m: number; east_m: number }) => {
+    const ix = Math.max(1, Math.min(G_N - 2, Math.round((p.north_m + G_HALF) / G_CELL)));
+    const iy = Math.max(1, Math.min(G_N - 2, Math.round((p.east_m + G_HALF) / G_CELL)));
+    if (gPass[ix * G_N + iy]) return { ix, iy };
+    for (let rad = 1; rad <= 10; rad++) for (let dx = -rad; dx <= rad; dx++) for (let dy = -rad; dy <= rad; dy++) {
+      const nx = ix + dx, ny = iy + dy;
+      if (nx < 1 || ny < 1 || nx >= G_N - 1 || ny >= G_N - 1) continue;
+      if (gPass[nx * G_N + ny]) return { ix: nx, iy: ny };
+    }
+    return null;
+  };
+  const gLos = (ax: number, ay: number, bx: number, by: number) => {
+    const dx = Math.abs(bx - ax), dy = Math.abs(by - ay), sx = ax < bx ? 1 : -1, sy = ay < by ? 1 : -1;
+    let x = ax, y = ay, err = dx - dy, steps = 0;
+    while (true) {
+      if (!gPass[x * G_N + y]) return false;
+      if (x === bx && y === by) return true;
+      if (++steps > 500) return false;
+      const px = x, py = y, e2 = err * 2;
+      if (e2 > -dy) { err -= dy; x += sx; }
+      if (e2 < dx) { err += dx; y += sy; }
+      if (x !== px && y !== py && (!gPass[px * G_N + y] || !gPass[x * G_N + py])) return false;
+    }
+  };
+  const gAstar = (from: { north_m: number; east_m: number }, to: { north_m: number; east_m: number }) => {
+    const s = gSnap(from), g = gSnap(to);
+    if (!s || !g) return null;
+    const gScore = new Float64Array(G_N * G_N).fill(Infinity), came = new Int32Array(G_N * G_N).fill(-1), closed = new Uint8Array(G_N * G_N);
+    const startId = s.ix * G_N + s.iy, goalId = g.ix * G_N + g.iy;
+    gScore[startId] = 0;
+    const heap = new MinHeap();
+    const heur = (ax: number, ay: number, bx: number, by: number) => Math.hypot(ax - bx, ay - by) * G_CELL;
+    heap.push([heur(s.ix, s.iy, g.ix, g.iy), startId]);
+    const dirs = [[-1, 0, 1], [1, 0, 1], [0, -1, 1], [0, 1, 1], [-1, -1, 1.4142], [-1, 1, 1.4142], [1, -1, 1.4142], [1, 1, 1.4142]];
+    let found = false;
+    while (heap.a.length) {
+      const cur = heap.pop()!, id = cur[1];
+      if (closed[id]) continue;
+      if (id === goalId) { found = true; break; }
+      closed[id] = 1;
+      const ix = Math.floor(id / G_N), iy = id % G_N;
+      for (const [dx, dy, w] of dirs) {
+        const nx = ix + dx, ny = iy + dy;
+        if (nx < 1 || ny < 1 || nx >= G_N - 1 || ny >= G_N - 1) continue;
+        const nid = nx * G_N + ny;
+        if (!gPass[nid] || closed[nid]) continue;
+        if (dx !== 0 && dy !== 0 && (!gPass[ix * G_N + ny] || !gPass[nx * G_N + iy])) continue;
+        const ng = gScore[id] + w * G_CELL;
+        if (ng < gScore[nid]) { gScore[nid] = ng; came[nid] = id; heap.push([ng + heur(nx, ny, g.ix, g.iy), nid]); }
+      }
+    }
+    if (!found) return null;
+    const raw: Array<{ north_m: number; east_m: number }> = [];
+    for (let k = goalId; k >= 0; k = came[k]) { raw.push({ north_m: -G_HALF + Math.floor(k / G_N) * G_CELL, east_m: -G_HALF + (k % G_N) * G_CELL }); if (k === startId) break; }
+    raw.reverse();
+    if (!raw.length) return null;
+    const rawIds: number[] = [];
+    for (let k = goalId; k >= 0; k = came[k]) { rawIds.push(k); if (k === startId) break; }
+    rawIds.reverse();
+    // Grid-based line-of-sight simplification (microseconds per segment, no polygon scans)
+    const simpIds: number[] = [rawIds[0]];
+    let i = 0;
+    while (i < rawIds.length - 1) {
+      let j = rawIds.length - 1;
+      for (; j > i + 1; j--) {
+        if (gLos(Math.floor(rawIds[i] / G_N), rawIds[i] % G_N, Math.floor(rawIds[j] / G_N), rawIds[j] % G_N)) break;
+      }
+      simpIds.push(rawIds[j]); i = j;
+    }
+    const simp: Array<{ north_m: number; east_m: number }> = simpIds.map((id) => ({ north_m: -G_HALF + Math.floor(id / G_N) * G_CELL, east_m: -G_HALF + (id % G_N) * G_CELL }));
+    simp[0] = { ...from }; simp[simp.length - 1] = { ...to };
+    return simp;
+  };
+
+  let astarCalls = 0;
+  let best: { startPt: { north_m: number; east_m: number }; wps: Array<{ north_m: number; east_m: number }>; names: string[]; originName: string; destName: string; originLabel: string; seamarksCount: number; totalLen: number; minC: number; legDist: number[]; legClear: number[]; score: number } | null = null;
+
+  for (let attempt = 0; attempt < 24; attempt++) {
+    // 1) Destination first: real named seamark (lighthouse / buoy / anchorage) strongly preferred when enabled.
+    const wantSeamarkDest = preferSeamarks && seamarkNodes.length >= 2 && rnd() < 0.82;
+    const destNode: VoyageNode | null = wantSeamarkDest
+      ? seamarkNodes[Math.floor(rnd() * seamarkNodes.length)]
+      : wPick(seamarkNodes.length ? seamarkNodes : waterNodes, []);
+    if (!destNode) break;
+
+    // 2) Origin: another real seamark (preferred, open water >= 200 m, away from chart edge) or a deep-water node.
+    const originSeamarks = seamarkNodes.filter((n) =>
+      n !== destNode && distPts(n.pt, destNode.pt) >= 500 && Math.hypot(n.pt.north_m, n.pt.east_m) <= 1900 &&
+      minLandClearance(n.pt, polys, true) >= 200);
+    const originWaters = waterNodes.filter((n) => distPts(n.pt, destNode.pt) >= 500);
+    const openWaters = originWaters.filter((n) => minLandClearance(n.pt, polys, true) >= 150);
+    let originNode: VoyageNode | null = null;
+    if (originSeamarks.length && (rnd() < 0.85 || !originWaters.length)) originNode = wPick(originSeamarks, []);
+    else originNode = wPick(openWaters.length ? openWaters : originWaters, []);
+    if (!originNode) continue;
+
+    const straightD = distPts(originNode.pt, destNode.pt);
+    if (straightD < cfg.minTotal * 0.5 || straightD > cfg.maxTotal * 1.05) continue;
+
+    // 3) Intermediate via nodes placed along the origin→destination corridor, preferring real seamarks nearby.
+    const hopCount = Math.round(straightD / cfg.hopTarget);
+    const nVia = Math.max(cfg.viaRange[0], Math.min(cfg.viaRange[1], hopCount - 1 + (rnd() < 0.35 ? 1 : 0)));
+    const chain: VoyageNode[] = [originNode];
+    const usedNodes: VoyageNode[] = [originNode, destNode];
+    const dn = destNode.pt.north_m - originNode.pt.north_m, de = destNode.pt.east_m - originNode.pt.east_m;
+    const lenD = Math.hypot(dn, de) || 1;
+    const perpN = -de / lenD, perpE = dn / lenD;
+    for (let k = 1; k <= nVia; k++) {
+      const t = k / (nVia + 1);
+      const jitter = (rnd() - 0.5) * Math.min(scale === 'long' ? 950 : 560, straightD * (scale === 'long' ? 0.36 : 0.24));
+      const ideal = {
+        north_m: originNode.pt.north_m + dn * t + perpN * jitter,
+        east_m: originNode.pt.east_m + de * t + perpE * jitter,
+      };
+      const prev = chain[chain.length - 1];
+      const validVia = (n: VoyageNode) =>
+        !usedNodes.includes(n) && distPts(n.pt, prev.pt) >= 240 && distPts(n.pt, destNode.pt) >= 230 &&
+        Math.hypot(n.pt.north_m, n.pt.east_m) <= MAX_NODE_R;
+      let pick: VoyageNode | null = null;
+      const nearSeamarks = seamarkNodes.filter((n) => validVia(n) && distPts(n.pt, ideal) <= 620);
+      if (nearSeamarks.length && rnd() < (preferSeamarks ? 0.78 : 0.3)) {
+        pick = nearSeamarks[Math.floor(rnd() * nearSeamarks.length)];
+      }
+      if (!pick) {
+        const nearWater = waterNodes.filter((n) => validVia(n) && distPts(n.pt, ideal) <= 620);
+        if (nearWater.length) pick = nearWater.reduce((a, b) => (distPts(a.pt, ideal) <= distPts(b.pt, ideal) ? a : b));
+      }
+      if (!pick) {
+        const safe = safePointNear(ideal, 80);
+        if (safe) {
+          const cand: VoyageNode = { pt: safe, name: '深水航道点', isSeamark: false };
+          if (validVia(cand) && distPts(cand.pt, ideal) <= 700) pick = cand;
+        }
+      }
+      if (!pick) break;
+      chain.push(pick); usedNodes.push(pick);
+    }
+    if (chain.length < 2) continue;
+    const fullChain = [...chain, destNode];
+
+    // Straight-hop sanity check before spending A* calls
+    let straightSum = 0, hopOk = true;
+    const maxHop = Math.max(cfg.hopTarget * 2.0, 1900);
+    for (let k = 1; k < fullChain.length; k++) {
+      const d = distPts(fullChain[k - 1].pt, fullChain[k].pt);
+      straightSum += d;
+      if (d < 180 || d > maxHop) { hopOk = false; break; }
+    }
+    if (!hopOk || straightSum < cfg.minTotal * 0.45 || straightSum > cfg.maxTotal * 1.35) continue;
+
+    // Plan each leg (fast LOS shortcut when corridor is already clear)
+    const pts: Array<{ north_m: number; east_m: number }> = [];
+    const anchorLabelByIdx = new Map<number, string>();
+    let anchorIdx = 0;
+    anchorLabelByIdx.set(0, fullChain[0].name === '深水航道点' ? '起航水域 A' : `${fullChain[0].name}`);
+    for (let k = 1; k < fullChain.length; k++) {
+      const a = fullChain[k - 1].pt, b = fullChain[k].pt;
+      let seg: Array<{ north_m: number; east_m: number }> | null = null;
+      if (segmentClearance(a, b, polys, 22) >= 70) seg = [a, b];
+      else { astarCalls++; seg = gAstar(a, b); }
+      if (!seg || seg.length < 2) { pts.length = 0; break; }
+      const startJ = k === 1 ? 0 : 1;
+      for (let j = startJ; j < seg.length; j++) {
+        const pt = { north_m: Number(seg[j].north_m.toFixed(1)), east_m: Number(seg[j].east_m.toFixed(1)) };
+        if (pts.length && distPts(pts[pts.length - 1], pt) < 60 && !(k === fullChain.length - 1 && j === seg.length - 1)) continue;
+        pts.push(pt);
+      }
+      anchorIdx = pts.length - 1;
+      anchorLabelByIdx.set(anchorIdx, fullChain[k].name === '深水航道点' ? '' : fullChain[k].name);
+    }
+    if (pts.length < 3 || anchorIdx !== pts.length - 1) continue;
+
+    // Build waypoints (everything after origin start) and aligned human-readable labels
+    const startPt = pts[0];
+    const wps: Array<{ north_m: number; east_m: number }> = [];
+    const names: string[] = [];
+    let turnCounter = 0, seamarksCount = 0;
+    for (let i = 1; i < pts.length; i++) {
+      if (wps.length && distPts(wps[wps.length - 1], pts[i]) < 150 && i < pts.length - 1) continue;
+      wps.push(pts[i]);
+      const isLast = i === pts.length - 1;
+      const lbl = anchorLabelByIdx.get(i) || (isLast ? '目的地深水点' : `转向航点 ${++turnCounter}`);
+      names.push(lbl);
+      if (seamarkNodes.some((n) => n.name === lbl)) seamarksCount++;
+    }
+    if (wps.length < 2 || wps.length > 11) continue;
+    if (originNode.isSeamark) seamarksCount++; // count origin harbour/seamark node too
+    const originLabel = originNode.name === '深水航道点' ? '起航水域 A' : `${originNode.name} 起航点`;
+
+    // Candidate screening: corridor clearance & total length only (speed profile / per-leg detail computed once for the winner)
+    const legDist: number[] = [];
+    const legClear: number[] = [];
+    let minC = minLandClearance(startPt, polys, true);
+    let totalLen = 0;
+    let prevPt = startPt;
+    for (let i = 0; i < wps.length; i++) {
+      const b = wps[i];
+      const d = distPts(prevPt, b);
+      const lc = segmentClearance(prevPt, b, polys, 22);
+      minC = Math.min(minC, lc);
+      totalLen += d;
+      legDist.push(d); legClear.push(lc);
+      prevPt = b;
+    }
+    if (minC < 56 || totalLen < cfg.minTotal * 0.65 || totalLen > cfg.maxTotal * 1.45) continue;
+
+    const turnPenalty = (() => {
+      let p = 0;
+      const seq = [startPt, ...wps];
+      for (let i = 1; i < seq.length - 1; i++) {
+        const h1 = Math.atan2(seq[i].east_m - seq[i - 1].east_m, seq[i].north_m - seq[i - 1].north_m);
+        const h2 = Math.atan2(seq[i + 1].east_m - seq[i].east_m, seq[i + 1].north_m - seq[i].north_m);
+        const tDeg = Math.abs(((h2 - h1 + Math.PI * 3) % (Math.PI * 2)) - Math.PI) * 180 / Math.PI;
+        p += Math.max(0, tDeg - 60) * 1.1;
+      }
+      return p;
+    })();
+    const score = minC * 2.5 + seamarksCount * (preferSeamarks ? 95 : 40) - Math.abs(totalLen - cfg.targetLen) * 0.25 - turnPenalty - Math.abs(wps.length - cfg.desiredWps) * 45;
+    if (!best || score > best.score) {
+      best = {
+        startPt, wps, names, originName: originNode.name === '深水航道点' ? '随机起航水域' : originNode.name,
+        destName: destNode.name === '深水航道点' ? '随机目的地水域' : destNode.name, originLabel,
+        seamarksCount, totalLen, minC, legDist, legClear, score,
+      };
+    }
+    const wantWps = scale === 'short' ? 2 : 4;
+    const destNamed = best ? best.destName !== '随机目的地水域' : false;
+    if (attempt >= 5 && best && best.seamarksCount >= (preferSeamarks ? 2 : 1) && best.minC >= 72 && best.wps.length >= wantWps && (!preferSeamarks || destNamed) && astarCalls < 16) break;
+  }
+
+  if (!best) return null;
+  const legSpeeds = computeLegSpeedProfile(best.startPt, best.wps, polys);
+  const legs: VoyagePlanLeg[] = [];
+  let etaSec = 0, prevPt = best.startPt, prevName = best.originLabel;
+  for (let i = 0; i < best.wps.length; i++) {
+    const spd = legSpeeds[i] ?? 4.0;
+    const d = best.legDist[i] ?? 0;
+    etaSec += d / Math.max(0.6, spd);
+    legs.push({
+      index: i + 1, from_name: prevName, to_name: best.names[i], distance_m: Math.round(d),
+      cruise_speed_ms: spd, min_clearance_m: Number((best.legClear[i] ?? 0).toFixed(1)),
+    });
+    prevPt = best.wps[i]; prevName = best.names[i];
+  }
+  void prevPt;
+  return {
+    start: {
+      north_m: Number(best.startPt.north_m.toFixed(2)), east_m: Number(best.startPt.east_m.toFixed(2)),
+      heading_rad: nedVectorToHeading(best.wps[0].north_m - best.startPt.north_m, best.wps[0].east_m - best.startPt.east_m),
+    },
+    waypoints: best.wps, lengthM: Math.round(best.totalLen), minClearanceM: Number(best.minC.toFixed(1)),
+    speedProfile: legSpeeds,
+    plan: {
+      seed, scale, origin_name: best.originName, dest_name: best.destName, origin_label: best.originLabel,
+      waypoint_names: best.names, total_distance_km: Number((best.totalLen / 1000).toFixed(2)),
+      eta_min: Number((etaSec / 60).toFixed(1)), min_clearance_m: Number(best.minC.toFixed(1)), via_seamarks_count: best.seamarksCount,
+      legs, planner: '海图网格 A* + 真实灯浮/锚地节点 + 净距/曲率/航速优化',
+    },
+  };
+}
+
+export function buildRealChartScenario(
+  bundle: CuratedChartBundle,
+  seed = 20261228,
+  opts?: { simTraffic?: boolean; voyageScale?: VoyageScale; preferSeamarks?: boolean },
+) {
   const radiusM = Math.min(2000, bundle.radius_km * 1000 - 50);
-  const { landPolys, seamarks } = polygonizeChartBundle(bundle, radiusM);
-  const route = planWaterRoute(landPolys, seed);
-  if (!route) throw new Error(`No navigable water route found in chart area ${bundle.id}`);
+  const { landPolys, seamarks } = cachedPolygonizeChartBundle(bundle, radiusM);
+  const voyageScale: VoyageScale = opts?.voyageScale ?? 'normal';
+  const preferSeamarks = opts?.preferSeamarks ?? true;
+  const aiRoute = planAiVoyagePlan(landPolys, seamarks, seed, { scale: voyageScale, preferSeamarks });
+  const fb = !aiRoute ? planWaterRoute(landPolys, seed) : null;
+  if (!aiRoute && !fb) throw new Error(`No navigable water route found in chart area ${bundle.id}`);
+  const routeStart = aiRoute ? aiRoute.start : fb!.start;
+  const routeWps = aiRoute ? aiRoute.waypoints : fb!.waypoints;
+  const routeLenM = aiRoute ? aiRoute.lengthM : fb!.lengthM;
+  const speedProfile = aiRoute ? aiRoute.speedProfile : computeLegSpeedProfile(routeStart, routeWps, landPolys);
+  let voyagePlan: AiVoyagePlanInfo;
+  if (aiRoute) voyagePlan = aiRoute.plan;
+  else {
+    const names = routeWps.map((_, i) => (i === routeWps.length - 1 ? '水道终点水域' : `水道转向航点 ${i + 1}`));
+    const legs: VoyagePlanLeg[] = [];
+    let prev: { north_m: number; east_m: number } = routeStart, prevName = '水道起航点', etaSec = 0, total = 0, minC = Infinity;
+    routeWps.forEach((w, i) => {
+      const d = distPts(prev, w), lc = segmentClearance(prev, w, landPolys, 16);
+      minC = Math.min(minC, lc); total += d; etaSec += d / Math.max(0.6, speedProfile[i] || 4);
+      legs.push({ index: i + 1, from_name: prevName, to_name: names[i], distance_m: Math.round(d), cruise_speed_ms: speedProfile[i] || 4, min_clearance_m: Number(lc.toFixed(1)) });
+      prev = w; prevName = names[i];
+    });
+    voyagePlan = {
+      seed, scale: voyageScale, origin_name: '水道起航水域', dest_name: '水道终点水域', origin_label: '水道起航点',
+      waypoint_names: names, total_distance_km: Number((total / 1000).toFixed(2)), eta_min: Number((etaSec / 60).toFixed(1)),
+      min_clearance_m: Number(minC.toFixed(1)), via_seamarks_count: 0, legs, planner: '海图网格 A* 水道航线规划（兜底）',
+    };
+  }
 
   const no_go_zones = landPolys.map((p) => ({
     id: p.id, name: p.name, vertices: p.vertices.map((v) => ({ north_m: Number(v.north_m.toFixed(2)), east_m: Number(v.east_m.toFixed(2)) })),
@@ -1011,7 +1432,7 @@ export function buildRealChartScenario(bundle: CuratedChartBundle, seed = 202612
   // USV cloneTargets requires t.waypoints array and stepTargets advances wp_index along waypoints.
   const targets: any[] = [];
   if (opts?.simTraffic !== false) {
-    const anchors = [route.start, ...route.waypoints];
+    const anchors = [routeStart, ...routeWps];
     const candidates: Array<{ a: { north_m: number; east_m: number }; b: { north_m: number; east_m: number } }> = [];
     for (const anchor of anchors) {
       for (let ring = 140; ring <= 320; ring += 90) {
@@ -1021,8 +1442,8 @@ export function buildRealChartScenario(bundle: CuratedChartBundle, seed = 202612
           const p2 = { north_m: anchor.north_m - Math.cos(ang) * ring * 0.5, east_m: anchor.east_m - Math.sin(ang) * ring * 0.5 };
           const len = Math.hypot(p2.north_m - p1.north_m, p2.east_m - p1.east_m);
           if (len < 160 || len > 700) continue;
-          if (Math.hypot(p1.north_m - route.start.north_m, p1.east_m - route.start.east_m) < 220) continue;
-          if (Math.hypot(p2.north_m - route.start.north_m, p2.east_m - route.start.east_m) < 220) continue;
+          if (Math.hypot(p1.north_m - routeStart.north_m, p1.east_m - routeStart.east_m) < 220) continue;
+          if (Math.hypot(p2.north_m - routeStart.north_m, p2.east_m - routeStart.east_m) < 220) continue;
           if (minLandClearance(p1, landPolys, true) < 80 || minLandClearance(p2, landPolys, true) < 80) continue;
           if (segmentClearance(p1, p2, landPolys, 12) < 70) continue;
           candidates.push({ a: p1, b: p2 });
@@ -1059,14 +1480,14 @@ export function buildRealChartScenario(bundle: CuratedChartBundle, seed = 202612
     name: `真实海图 · ${bundle.name}`,
     category: 'R4_narrow_channel',
     family: 'open_seamap_chart',
-    description: `接入 OpenSeaMap 真实电子海图与 OSM 矢量岛礁（${bundle.name}），航线由海图陆地多边形 A* 水域规划生成；AIS 可接 Pelyr 实时船位。`,
+    description: `接入 OpenSeaMap 真实电子海图与 OSM 矢量岛礁（${bundle.name}），AI 航次规划：${voyagePlan.origin_name} → ${voyagePlan.dest_name}（${voyagePlan.total_distance_km} km / ${voyagePlan.waypoint_names.length + 1} 点 / 最小净距 ${voyagePlan.min_clearance_m} m）；AIS 可接 Pelyr 实时船位。`,
     model: 'nomoto',
     env,
     duration_s: 540,
     target_speed_ms: 4.0,
     origin: { ...bundle.center },
-    ownship_init: { north_m: Number(route.start.north_m.toFixed(2)), east_m: Number(route.start.east_m.toFixed(2)), heading_rad: route.start.heading_rad, speed_ms: 3.2 },
-    waypoints: route.waypoints,
+    ownship_init: { north_m: Number(routeStart.north_m.toFixed(2)), east_m: Number(routeStart.east_m.toFixed(2)), heading_rad: routeStart.heading_rad, speed_ms: 3.2 },
+    waypoints: routeWps,
     targets,
     no_go_zones,
     scheduled_faults: [],
@@ -1075,8 +1496,8 @@ export function buildRealChartScenario(bundle: CuratedChartBundle, seed = 202612
       area_id: bundle.id, area_name: bundle.name, center: bundle.center, radius_km: bundle.radius_km,
       source: bundle.source, attribution: bundle.attribution, fetched_at: bundle.fetched_at,
       land_poly_count: landPolys.length, seamark_count: seamarks.length, seamarks,
-      route_length_m: route.lengthM, route_seed: seed, synthetic_traffic_count: targets.length,
-      leg_speed_profile_ms: computeLegSpeedProfile(route.start, route.waypoints, landPolys),
+      route_length_m: routeLenM, route_seed: seed, synthetic_traffic_count: targets.length,
+      leg_speed_profile_ms: speedProfile, voyage_plan: voyagePlan, voyage_scale: voyageScale, prefer_seamarks: preferSeamarks,
     },
   } as any;
 }
