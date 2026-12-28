@@ -209,26 +209,30 @@ export function CloudSupervisorApp() {
   const [soundOn, setSoundOn] = useState(true);
   const [dismissedSeq, setDismissedSeq] = useState<number>(-1);
   const audioCtxRef = useRef<AudioContext | null>(null);
+  const audioUnlockedRef = useRef(false);
   const soundOnRef = useRef(soundOn);
   soundOnRef.current = soundOn;
   const lastSeqRef = useRef<{ collision: number | null; alarm: number | null }>({ collision: null, alarm: null });
   const lastWarnBeepRef = useRef<number>(0);
   const prevCollNowRef = useRef<boolean>(false);
 
+  // Only call unlockAudio() from real user gesture handlers (pointerdown / keydown / sound button click).
   const unlockAudio = () => {
     try {
       const AC = (window as any).AudioContext || (window as any).webkitAudioContext;
       if (!AC) return;
       if (!audioCtxRef.current) audioCtxRef.current = new AC();
-      if (audioCtxRef.current && audioCtxRef.current.state === 'suspended') void audioCtxRef.current.resume();
+      if (audioCtxRef.current) {
+        if (audioCtxRef.current.state === 'suspended') void audioCtxRef.current.resume().catch(() => {});
+        audioUnlockedRef.current = true;
+      }
     } catch { /* ignore */ }
   };
   const playBeepPattern = (kind: 'collision' | 'warning') => {
-    if (!soundOnRef.current) return;
+    if (!soundOnRef.current || !audioUnlockedRef.current) return;
     try {
-      unlockAudio();
       const ctx = audioCtxRef.current;
-      if (!ctx) return;
+      if (!ctx || ctx.state !== 'running') return;
       const t0 = ctx.currentTime;
       const tones = kind === 'collision' ? [[880, 0], [660, 0.18], [880, 0.36], [660, 0.54]] : [[740, 0], [740, 0.22]];
       for (const [freq, off] of tones) {
@@ -338,9 +342,27 @@ export function CloudSupervisorApp() {
         retryMs = Math.min(2500, Math.round(retryMs * 1.5));
       };
     };
+    // Clean WebSocket close before entering Back-Forward Cache (avoids Chromium abort + 1006 + console error).
+    const onPageHide = () => {
+      closed = true;
+      if (reconnectTimer !== null) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+      const ws = wsRef.current;
+      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+        try { ws.close(1000, 'pagehide'); } catch { /* ignore */ }
+      }
+    };
+    // On BFCache restore reload once so latest index.html (max-age=0) and hashed bundle load cleanly.
+    const onPageShow = (ev: PageTransitionEvent) => {
+      if (ev.persisted) window.location.reload();
+    };
+    window.addEventListener('pagehide', onPageHide);
+    window.addEventListener('pageshow', onPageShow);
+
     connect();
     return () => {
       closed = true;
+      window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener('pageshow', onPageShow);
       if (reconnectTimer !== null) clearTimeout(reconnectTimer);
       wsRef.current?.close();
     };
@@ -601,7 +623,7 @@ export function CloudSupervisorApp() {
         )}
         <button
           data-testid="sound-toggle"
-          onClick={() => { unlockAudio(); const next = !soundOn; setSoundOn(next); if (next) playBeepPattern('warning'); }}
+          onClick={() => { unlockAudio(); const next = !soundOn; setSoundOn(next); if (next) setTimeout(() => playBeepPattern('warning'), 150); }}
           title="开启或关闭碰撞/危险预警蜂鸣声（浏览器需先点击一次页面解锁音频）"
           className={`px-3 shrink-0 border-l border-slate-700 text-[11px] font-semibold cursor-pointer ${soundOn ? 'bg-slate-900 text-cyan-200 hover:bg-slate-800' : 'bg-slate-900 text-slate-400 hover:text-slate-200'}`}
         >
