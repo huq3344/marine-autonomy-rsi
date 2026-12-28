@@ -2,6 +2,11 @@ node_modules/
 .wrangler/
 .dev.vars
 wasm/target/
+target/
+training/**/target/
+dist_test/
+__pycache__/
+*.pyc
 dist-supervisor/
 *.log
 .DS_Store

@@ -101,8 +101,14 @@ function scenarioVisibilityNm(sc: any): number {
   return 10.0;
 }
 
+// Small, capped penalty on Simplex interventions: nudges AH policy away from proposals the shield
+// must reject, WITHOUT ever discouraging the shield itself (collision -220 dominates by >7x).
+export const SHIELD_INTERVENTION_PENALTY = 4;
+export const SHIELD_INTERVENTION_PENALTY_CAP = 30;
+
 export function computeReward(r: any): number {
   let s = 0;
+  s -= Math.min(SHIELD_INTERVENTION_PENALTY_CAP, Math.max(0, Number(r.shield_interventions) || 0) * SHIELD_INTERVENTION_PENALTY);
   if (r.collisions > 0) s -= 220 + 25 * Math.min(5, r.collisions - 1);
   if (r.fence_breaches > 0) s -= 140 + Math.min(60, r.fence_breaches * 0.25);
   if (r.safety_pass) s += 60; else s -= 25;

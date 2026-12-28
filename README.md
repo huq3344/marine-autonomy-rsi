@@ -201,3 +201,71 @@ node scripts/test_ais_live.mjs         # Pelyr 单位换算/过滤/DR/限速/密
 node scripts/build_supervisor.mjs      # 构建真实海图 + 3D 监督台到 pages/supervisor/
 node scripts/smoke_chart_ais.mjs <URL> # 本地 Miniflare 或线上 WS/REST/瓦片代理冒烟
 ```
+
+## 协议 v5：GRU h64 预测 + PPO 预训/线上 ES 精调 + vision_v2 视觉仲裁 + VLM 离线监督
+
+> 同样坚持原 Rust `marine-autonomy` `.rs` 与原 USV Sim Lab `.ts`/配置零修改；全部扩展位于自有桥 crate `wasm/src/lib.rs`、独立训练 crate `training/gru_h64_trainer`、`src/rsi/`、`tools/vision_service/` 与 `scripts/`。原 Simplex 安全护盾全程兜底。
+
+### 1. 线上 GRU（隐藏层 h=64）接入 WASM 桥 `brain.predictor`
+
+- **离线重训**：`training/gru_h64_trainer` 为独立 Rust crate（纯 path 依赖上游公开 API，零外部 crate），对上游公开 `gru_forward_seq`/`gru_backward_seq` 与自定义三模态头做反向传播训练（解析梯度经数值梯度校验 `max_rel_err≈2.4e-4`，与上游 `predict_seq` 前向位置差 `<2.3e-5 m`）。训练 3400 样本 / 验证 700 样本，模态准确率 **100%**，强转向验证集平均 ADE **11.34m**（对比恒速外推 CV **79.56m**，误差降低约 **86%**，亦优于 h32 参照的 11.54m）。权重导出到 `wasm/assets/traj_predictor_h64.txt` 并在编译期内嵌进 WASM。
+- **桥内接线**：`configure_policy` 将内嵌模型赋给 `LabBrain::predictor`，使候选评估 `eval_candidate_batch` 与 `SimplexShield` 的候选仿真都直接使用 `pred_path`（12 个 5s 网格点，共 60s）替代恒速外推；护盾预测兜底逻辑不变。
+- **上游输入时序修正（在桥内完成，不改上游源码）**：上游 `target_hist` 默认按 0.1s 控制 tick 记录「相对移动本船的位置」，但 GRU 训练假设的是 **2.000s 间隔、目标地面位移**。桥内自建固定 `brain.origin` 坐标系下的目标绝对本地 NED 历史（线性插值位置、最短角插值航向），重采样到精确 2s 网格再注入 `target_hist`。另外修复了非 AIS 目标 JSON 带 `"mmsi":0` 导致上游历史回退键全部碰撞到 `key=0` 的问题（`mmsi==0` 时省略 `mmsi` 字段）。
+- **开关**：基因/策略块 `use_gru`（默认 true）；`policy_status` 与 shielded step 响应返回 `gru_loaded`、`gru_hdim:64`、`gru_track_keys`；工具请求 `{type:'gru_predict', own_hdg_deg, samples}` 可直接测试桥内三模态输出。
+- **不确定性表示边界**：当前 GRU 输出的是 **3 模态（匀速/左转/右转）概率 + 各模态速度尺度/曲率参数**（即离散模态概率与参数分布），没有额外的连续高斯 σ 协方差头；候选评估按多模态/最高概率路径传播误差，最终安全边界仍由 `SimplexShield` 净距/禁航检查保证。
+
+### 2. 「本地 PPO 预训 + 线上免梯度 ES 精调」+ 护盾干预小惩罚
+
+- **PPO 原点注入**：本地训练好的 IvP 代价权重策略 `policy_weight_ppo.best.txt`（`PolicyModel::Weight`，`dims 12 32 4`，不直出舵角）复制为 `wasm/assets/ppo_weight_seed.txt` 内嵌进桥。当 `use_ppo_base=true`（默认）时，ES 子空间基座改为 PPO 权重精确值（`z = 0` 时输出与原文件前向误差 `<4e-7`），ES 只在 12 维确定性随机方向上做小幅扰动（`scale = 0.045/√12`）并结合 4 维代价权重乘子 `pw` 精调。`use_ppo_base=false` 可切回旧随机基座做消融对照。
+- **适应度小惩罚**：`src/rsi/evaluator.ts` 中 `computeReward` 增加 `shield_interventions × 4` 分惩罚（**上限 30 分**）。碰撞惩罚仍为 `-220`（是干预惩罚上限的 7 倍以上），只引导上层策略少提出会被护盾拦截的动作，绝不惩罚护盾本身履职。
+- **协议 v5 迁移**：`src/trainer.ts` `protocolVersion` 升级为 `5`。加载旧 DO 状态时保留冠军船体控制参数，策略基因重置到 PPO 原点（`pol_mode=1, pz*=0, pw*=1`），清空未配对种群与中间盲测缓存并记录中文升级说明。**密封盲测集 `src/rsi/blind_bench.ts` 与 `blindSpecAt` 完全不动**；现任冠军在新机制下重新测量盲测基线以保证配对公平。
+
+### 3. 独立视觉进程（1280 海平线切片 + 号灯/号型 + 捕鱼法律状态仲裁）
+
+- **运行位置与依赖**：`tools/vision_service/vision_service.py` 是跑在船载工控机或岸基站的独立进程（**不在 Cloudflare Workers 内运行 ONNX/Python**）。
+  - 默认 `--backend classical` 为零第三方依赖（纯 Python stdlib）参考检测器，便于无 GPU 环境离线测试与链路验证。
+  - 生产可接 `--backend onnx --model /path/to/detector.onnx --license Apache-2.0 --classes-json classes.json`（需在该主机自行安装 `onnxruntime numpy`，脚本只解析 RT-DETR 风格 `[N,6]` 输出并将类别映射到 12 类 `MarineTargetKind`）。仓库**不分发任何模型权重**。
+- **许可红线守卫**：Ultralytics 包（含其内置 RT-DETR）是 **AGPL-3.0**；原百度 `lyuwenyu/RT-DETR` 官方仓库为 **Apache-2.0**。视觉服务默认只允许 `Apache-2.0 / MIT / BSD-3-Clause` 声明许可；`--license AGPL-3.0` 或未知许可会直接拒绝启动（非零退出），除非已购买商业企业许可并显式传 `--allow-agpl`。类别映射表中的非法 `MarineTargetKind` 也会拒绝启动。
+- **1280 切片复检**：整帧缩至最大宽 640 推理一次 + 海平线带切 3 块重叠区域各放大到 **1280 宽**复检 → IoU 0.45 NMS 合并（切片补出的号灯也会回填）。实测 1920 宽画面中 4×3px 远船在 640 整帧检出数为 0、经 1280 切片成功召回且针孔方位误差 <0.1°。
+- **外观/号灯/号型与法律状态分离**：
+  - 输出兼容上游 `VisionFrameV2::from_json_line` 的 `type:"vision_obs"` 帧（含 `kind`（12 类 `MarineTargetKind`）、`lights`（`LightColor`：Red/Green/White/Yellow/Unknown）、`light_pattern`（如 `green_over_white`、`red_over_white`、`sidelights`）、`day_shape`（如 `two_cones_apex_together`）、`bearing_rel_deg`、`waterline_row`、`ipm_range_coarse_m`）。纯红外 PGM 标 `modality:'ir'`、`light_pattern:'ir_lights'`，不虚报红绿颜色。
+  - **IPM 粗测距只在可见水线且位于海平线下方时计算**，夜间纯灯号观测 `ipm_range_coarse_m=null`。桥内对视觉 IPM 置信度压到 `[0.22, 0.62]`，**绝不覆盖雷达距离**；无距离纯灯号观测只按方位（误差 <4.5°）关联已有雷达/AIS 航迹附加灯号属性，**不向 `TrackManager` 注入假距离或假航迹**。
+  - 桥内捕鱼状态仲裁 `arbitrate_track_fishing`（只读感知属性，不读场景真值）：AIS `nav_status==7` → 法律宣告捕鱼；`nav_status==1` → 锚泊；明确 `nav_status==0` 时仅外观像渔船 → **判非捕鱼**（除非有渔作业灯叠或号型且 SOG ≤4.6 m/s）；无明确 AIS 时按渔灯叠/双锥号型+SOG（≤5.2 m/s）或外观+低 SOG（≤3.2 m/s）综合判定。融合规划 JSON 透传 `marine_kind`、`light_pattern`、`day_shape`、`is_fishing`、`nav_status`、`arb_reason`。
+- **在线训练闭环与外部服务的接口关系**：云端 Workers 训练闭环吃的是模拟器 `RawPlotGenerator` 生成的带噪/漏报 `kind:'vision_v2'` 点迹（独立 `vrng` 随机源，**不改变雷达/AIS `this.rng` 抽样序列**，CRN 配对保持不变），在 WASM 桥内完成融合与仲裁；真实相机帧则由本外部进程处理，产出的 `vision_obs` 可直接给上游 `VisionFrameV2` 接口，或按目标列表转成 `kind:'vision_v2'` 原始点迹送入桥内 `raw_plots`。
+- **用法**：
+  ```bash
+  # 离线单帧推理（PGM/PPM，纯 stdlib）
+  python tools/vision_service/vision_service.py --image frame.ppm --meta-json '{"hfov_deg":50,"cam_height_m":8}'
+  # TCP NDJSON 视觉帧服务（5 Hz，供外部感知适配器消费）
+  python tools/vision_service/vision_service.py --listen 127.0.0.1:19560 --dir ./frames --hz 5
+  ```
+
+### 4. VLM 离线语义 ODD / 复盘 / 场景提案（不进实时控制环）
+
+`scripts/vlm_odd_review.mjs` 为纯 Node 离线脚本，调用 OpenAI 兼容云端 API（GTX 1660 4GB 本机无需也无法实时跑 7B VLM）：
+
+```bash
+export VLM_API_BASE="https://your-openai-compatible-endpoint/v1"
+export VLM_API_KEY="sk-..."        # 只从环境变量读取，禁止作为 CLI 参数或写入 URL
+export VLM_MODEL="your-vlm-model"
+
+# 1) 低频 0.1~0.5 Hz 枚举式语义 ODD 标注（仿真时间间隔采样 + 墙钟最小间隔 + 最大调用预算）
+node scripts/vlm_odd_review.mjs odd --input frames.json --hz 0.2 --max-calls 20 --out reports/vlm_odd.jsonl
+# 2) 离线回合复盘摘要与基因建议（自动按 GENE_BOUNDS / POLICY_GENE_BOUNDS clamp，未知键/护盾开关丢弃；只落盘不改冠军）
+node scripts/vlm_odd_review.mjs review --input episode.json --out reports/vlm_review.json
+# 3) 新测试场景提案：默认只生成本地 train-only 预览；显式 --apply 才发送到现有 trainer 的 /api/inject
+node scripts/vlm_odd_review.mjs propose --prompt "浓雾中渔区小目标+阵风" --out reports/vlm_props.json
+node scripts/vlm_odd_review.mjs propose --prompt "..." --apply --trainer-url https://marine-autonomy-rsi.<子域>.workers.dev
+```
+
+- **故障保守回退**：API 超时、HTTP 错误、非 JSON 输出、非法枚举值统一回退为 `{odd_status:'uncertain', recommended_action:'handover_baseline', confidence:0, valid:false}`；`degraded/out_of_odd` 状态若模型误给 `continue_ah` 会被强制改为基线交接。
+- **密钥与注入边界**：Key 仅放 `Authorization: Bearer` 请求头，日志与落盘文件统一正则脱敏；提案严格白名单（`FAMILIES`、`ALL_FAULTS`、`jitter/adversarial/crossover`、强度 `[0.1,1]`），只通过现有 trainer `POST /api/inject` 发送白名单参数，由 trainer 保证 train-only `injectQueue` 最多占训练批次 **25%** 槽位；绝不写入 `blind_bench.ts`，也绝不携带 `sealed_blind` 或 `cloud_val_sealed` 标签。
+
+### 5. 协议 v5 测试命令
+
+```bash
+node scripts/test_protocol_v5.mjs        # GRU h64、PPO z=0 精确对齐、干预惩罚、捕鱼仲裁 A/B/C 与 CRN 隔离（22 项）
+node scripts/test_vision_service.mjs     # 1280 切片召回、夜间灯色分离、IR、许可守卫、TCP 服务与上游 Rust 解析对拍（17 项）
+node scripts/test_vlm_odd.mjs            # 本地 mock 云端 API 测 0.1~0.5 Hz 采样、保守回退、基因 clamp、脱敏与 /inject 边界（25 项）
+```
+

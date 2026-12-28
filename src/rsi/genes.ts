@@ -72,6 +72,11 @@ export function defaultPolicyGeneFields(): Record<string, number> {
   return out;
 }
 
+/** Exact PPO-pretrained policy point inside subspace ES (z = 0, cost multipliers = 1). */
+export function ppoOriginPolicyFields(): Record<string, number> {
+  return { ...defaultPolicyGeneFields(), pol_mode: 1 };
+}
+
 export function clampPolicyKey(k: string, v: number): number {
   const [lo, hi] = POLICY_GENE_BOUNDS[k];
   const c = Math.max(lo, Math.min(hi, Number.isFinite(v) ? v : lo));
@@ -79,7 +84,10 @@ export function clampPolicyKey(k: string, v: number): number {
 }
 
 /** Build the `policy` block sent in reset JSON for the Rust WASM policy + shield bridge. */
-export function policyBlockFromGene(gene?: Partial<Gene> | null, overrides?: Partial<{ use_shield: boolean; enabled: boolean }>): Record<string, unknown> {
+export function policyBlockFromGene(
+  gene?: Partial<Gene> | null,
+  overrides?: Partial<{ use_shield: boolean; enabled: boolean; use_gru: boolean; use_ppo_base: boolean }>,
+): Record<string, unknown> {
   if (!gene || Object.keys(gene).length === 0) return { enabled: false };
   const def = defaultPolicyGeneFields();
   const mode = clampPolicyKey('pol_mode', Number(gene.pol_mode ?? def.pol_mode));
@@ -87,12 +95,15 @@ export function policyBlockFromGene(gene?: Partial<Gene> | null, overrides?: Par
   for (let k = 0; k < 12; k++) z.push(clampPolicyKey(`pz${k}`, Number(gene[`pz${k}`] ?? def[`pz${k}`])));
   const cost_scale: number[] = [];
   for (let k = 0; k < 4; k++) cost_scale.push(clampPolicyKey(`pw${k}`, Number(gene[`pw${k}`] ?? def[`pw${k}`])));
+  const geneAny = gene as Record<string, number | undefined>;
   return {
     enabled: overrides?.enabled ?? true,
     mode,
     z,
     cost_scale,
     use_shield: overrides?.use_shield ?? true, // Simplex shield locked ON for deployment
+    use_gru: overrides?.use_gru ?? (geneAny.use_gru !== 0),
+    use_ppo_base: overrides?.use_ppo_base ?? (geneAny.use_ppo_base !== 0),
     replan_every: clampPolicyKey('pol_replan_every', Number(gene.pol_replan_every ?? def.pol_replan_every)),
     shield_min_cpa_m: clampPolicyKey('shield_min_cpa_m', Number(gene.shield_min_cpa_m ?? def.shield_min_cpa_m)),
     shield_hold_ms: clampPolicyKey('shield_hold_ms', Number(gene.shield_hold_ms ?? def.shield_hold_ms)),

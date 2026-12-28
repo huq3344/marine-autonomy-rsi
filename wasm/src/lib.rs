@@ -33,13 +33,20 @@ use marine_autonomy::learning::policy::{
   ctx_features, weight_components, PolicyModel, CAND_TEMPLATES, CTX_FEAT_DIM,
   N_WEIGHT_DIMS, WEIGHT_BASE,
 };
+use marine_autonomy::learning::traj_pred::TrajPredictor;
 use marine_autonomy::learning::TinyMlp;
 use marine_autonomy::perception::ais::{encode_type123, AisReport};
+use std::sync::Arc;
 
 const IN_CAP: usize = 1024 * 1024;
 const OUT_CAP: usize = 1024 * 1024;
 const ES_Z_DIM: usize = 12;
 const POLICY_BASE_SEED: u64 = 202_701_13;
+
+// Protocol v5: local PPO-pretrained weight policy as ES base + offline GRU h=64 predictor.
+// Both assets are embedded at compile time; no runtime filesystem access is required on Workers.
+const PPO_SEED_TXT: &str = include_str!("../assets/ppo_weight_seed.txt");
+const GRU_H64_TXT: &str = include_str!("../assets/traj_predictor_h64.txt");
 
 static mut IN_BUF: [u8; IN_CAP] = [0u8; IN_CAP];
 static mut OUT_BUF: [u8; OUT_CAP] = [0u8; OUT_CAP];
@@ -60,6 +67,13 @@ struct PolicyBridge {
   has_ah: bool,
   last_base_hdg: f64,
   last_base_spd: f64,
+  use_gru: bool,
+  use_ppo_base: bool,
+  gru: Option<Arc<TrajPredictor>>,
+  // Per-target timestamped samples (ts_ms, target_n_local, target_e_local, vn, ve, thdg)
+  // in fixed bridge origin frame (target ground positions, NOT moving-ownship relative).
+  gru_hist: HashMap<u64, VecDeque<(u64, f64, f64, f64, f64, f64)>>,
+  gru_last_rec_ts: u64,
   shield_brain: ShieldedBrain,
 }
 
@@ -69,9 +83,19 @@ impl PolicyBridge {
       enabled: false, use_shield: true, mode: 0, model: None,
       cost_scale: [1.0; N_WEIGHT_DIMS], replan_every: 2, step_ctr: 0,
       last_ah_hdg: 0.0, last_ah_spd: 0.0, has_ah: false,
-      last_base_hdg: 0.0, last_base_spd: 0.0, shield_brain: ShieldedBrain::new(),
+      last_base_hdg: 0.0, last_base_spd: 0.0,
+      use_gru: true, use_ppo_base: true, gru: None,
+      gru_hist: HashMap::new(), gru_last_rec_ts: 0,
+      shield_brain: ShieldedBrain::new(),
     }
   }
+}
+
+struct VisAttr {
+  pos: GeoPoint,
+  vkind: String,
+  pattern: String,
+  day_shape: String,
 }
 
 struct PercBridge {
@@ -81,6 +105,8 @@ struct PercBridge {
   origin: GeoPoint,
   pos_hist: HashMap<u32, VecDeque<(u64, GeoPoint)>>,
   fish_map: HashMap<u32, bool>,
+  nav_map: HashMap<u32, f64>,
+  vis_attr_map: HashMap<u32, (u64, String, String, String)>, // track_id (u32) -> (seen_ms, vkind, pattern, day_shape)
   vel_window_ms: u64,
   last_fused_count: usize,
   last_raw_count: usize,
@@ -92,7 +118,8 @@ impl PercBridge {
     Self {
       mode: 0, tm: TrackManager::new(), feed: SensorFeed::new(),
       origin: GeoPoint { lat: 30.0, lon: 120.0 },
-      pos_hist: HashMap::new(), fish_map: HashMap::new(),
+      pos_hist: HashMap::new(), fish_map: HashMap::new(), nav_map: HashMap::new(),
+      vis_attr_map: HashMap::new(),
       vel_window_ms: 10_000, last_fused_count: 0, last_raw_count: 0,
       last_fused_json: "[]".to_string(),
     }
@@ -144,8 +171,28 @@ impl SmallRng {
   }
 }
 
-fn build_policy_model(mode: u8, z: &[f64], dims_override: Option<Vec<usize>>) -> Result<Option<PolicyModel>, String> {
+fn build_policy_model(mode: u8, z: &[f64], dims_override: Option<Vec<usize>>, use_ppo_base: bool) -> Result<Option<PolicyModel>, String> {
   if mode == 0 { return Ok(None); }
+  if mode == 1 && use_ppo_base {
+    // PPO-pretrained local policy (policy_weight_ppo.best.txt) is the exact z=0 centre of ES.
+    // ES then refines in a bounded 12-dim deterministic random subspace around PPO weights.
+    if let Ok(pm) = PolicyModel::from_text(PPO_SEED_TXT) {
+      if let PolicyModel::Weight { policy, value, log_std } = pm {
+        let dims_p = policy.dims.clone();
+        let mut flat = policy.to_flat_values();
+        let n = flat.len();
+        let scale = 0.045 / (ES_Z_DIM as f64).sqrt();
+        for j in 0..ES_Z_DIM {
+          let zj = z.get(j).copied().unwrap_or(0.0).clamp(-4.0, 4.0);
+          if zj.abs() < 1e-12 { continue; }
+          let mut rng = SmallRng(0x51A7_BEE1_2027_0128u64 ^ (j as u64).wrapping_mul(0xD1B5_4A32_D192_ED03));
+          for i in 0..n { flat[i] += (scale * zj * rng.gauss()) as f32; }
+        }
+        let p_new = TinyMlp::from_flat_values(&dims_p, &flat)?;
+        return Ok(Some(PolicyModel::Weight { policy: p_new, value, log_std }));
+      }
+    }
+  }
   let dims = dims_override.unwrap_or_else(|| vec![CTX_FEAT_DIM, 8, N_WEIGHT_DIMS]);
   let base_flat = build_mlp_flat_custom(&dims, POLICY_BASE_SEED);
   let n = base_flat.len();
@@ -184,6 +231,10 @@ fn configure_policy(pj: Option<&Json>, req: &Json) {
   p.last_ah_spd = 0.0;
   p.last_base_hdg = 0.0;
   p.last_base_spd = -1.0;
+  p.use_gru = pj.map(|j| j.bool_or("use_gru", true)).unwrap_or(true);
+  p.use_ppo_base = pj.map(|j| j.bool_or("use_ppo_base", true)).unwrap_or(true);
+  p.gru_hist.clear();
+  p.gru_last_rec_ts = 0;
   let mut scfg = SimplexConfig::default();
   scfg.min_cpa_m = 45.0;
   scfg.hold_ms = 8_000;
@@ -205,7 +256,7 @@ fn configure_policy(pj: Option<&Json>, req: &Json) {
       p.cost_scale = cs;
       let z: Vec<f64> = j.get("z").and_then(|a| a.as_arr()).map(|arr| arr.iter().map(|v| v.as_f64().unwrap_or(0.0)).collect()).unwrap_or_default();
       let dims = j.get("dims").and_then(|a| a.as_arr()).map(|arr| arr.iter().filter_map(|v| v.as_f64().map(|x| x as usize)).collect::<Vec<_>>());
-      p.model = build_policy_model(p.mode, &z, dims).unwrap_or(None);
+      p.model = build_policy_model(p.mode, &z, dims, p.use_ppo_base).unwrap_or(None);
     }
     _ => {
       p.enabled = false;
@@ -215,6 +266,10 @@ fn configure_policy(pj: Option<&Json>, req: &Json) {
   }
   p.shield_brain.shield = SimplexShield::new(scfg);
   p.shield_brain.policy = None;
+  // Wire the embedded GRU (hidden=64) directly into LabBrain::predictor so BOTH
+  // eval_candidate_batch rollout and SimplexShield use GRU pred_path over CV extrapolation.
+  p.gru = if p.enabled && p.use_gru { TrajPredictor::from_text(GRU_H64_TXT).ok().map(Arc::new) } else { None };
+  p.shield_brain.brain.predictor = p.gru.clone();
 }
 
 fn configure_perception(cfg: Option<&Json>, req: &Json) {
@@ -232,6 +287,8 @@ fn configure_perception(cfg: Option<&Json>, req: &Json) {
       pc.feed = SensorFeed::new();
       pc.pos_hist.clear();
       pc.fish_map.clear();
+      pc.nav_map.clear();
+      pc.vis_attr_map.clear();
       pc.last_fused_count = 0;
       pc.last_raw_count = 0;
       pc.last_fused_json = "[]".to_string();
@@ -250,11 +307,99 @@ impl JsonIdx for Json {
   fn idx(&self, i: usize) -> Option<&Json> { self.as_arr().and_then(|a| a.get(i)) }
 }
 
-fn obs_to_json(source: &str, mmsi: u64, lat: f64, lon: f64, sog: f64, cog: f64, hdg: f64, is_fish: bool) -> String {
+#[allow(clippy::too_many_arguments)]
+fn obs_to_json_full(source: &str, mmsi: u64, lat: f64, lon: f64, sog: f64, cog: f64, nav_status: i32, is_fish: bool, marine_kind: &str, pattern: &str, day_shape: &str, arb_reason: &str) -> String {
+  // Omit mmsi when 0 so upstream target_hist fallback key `10_000_000 + idx` stays unique per non-AIS track
+  // instead of collapsing every non-AIS track into key 0.
+  let mmsi_field = if mmsi > 0 { format!("\"mmsi\":{},", mmsi) } else { String::new() };
   format!(
-    "{{\"source\":\"{}\",\"mmsi\":{},\"lat\":{:.7},\"lon\":{:.7},\"sog_ms\":{:.4},\"cog_deg\":{:.3},\"heading_deg\":{:.3},\"nav_status\":{},\"is_fishing\":{}}}",
-    source, mmsi, lat, lon, sog.max(0.0), norm_deg(cog), norm_deg(hdg), if is_fish { 7 } else { 0 }, is_fish
+    "{{\"source\":\"{}\",{}\"lat\":{:.7},\"lon\":{:.7},\"sog_ms\":{:.4},\"cog_deg\":{:.3},\"heading_deg\":{:.3},\"nav_status\":{},\"is_fishing\":{},\"marine_kind\":{},\"light_pattern\":{},\"day_shape\":{},\"arb_reason\":{}}}",
+    source, mmsi_field, lat, lon, sog.max(0.0), norm_deg(cog), norm_deg(cog), nav_status, is_fish,
+    json_str(marine_kind), json_str(pattern), json_str(day_shape), json_str(arb_reason)
   )
+}
+
+fn non_fish_kind_name(k: &str) -> String {
+  match k {
+    "PowerDrivenUnknown" | "CargoOrTanker" | "Sailing" | "ConstrainedDraftOrRam" | "NotUnderCommand"
+    | "AtAnchorOrMoored" | "SmallCraftKayak" | "PersonInWater" | "BuoyOrMarker" | "FloatingDebris" | "UnknownVessel" => k.to_string(),
+    "FishingEngaged" => "PowerDrivenUnknown".to_string(),
+    _ => "UnknownVessel".to_string(),
+  }
+}
+
+fn pattern_from_lights(lights: Option<&Json>) -> String {
+  let mut has_red = false;
+  let mut has_green = false;
+  let mut has_white = false;
+  let mut n = 0usize;
+  if let Some(arr) = lights.and_then(|l| l.as_arr()) {
+    for l in arr {
+      n += 1;
+      match l.str_or("color", "Unknown") {
+        "Red" => has_red = true,
+        "Green" => has_green = true,
+        "White" => has_white = true,
+        _ => {}
+      }
+    }
+  }
+  if n == 0 { return "none".into(); }
+  if n == 1 && has_white { return "single_white".into(); }
+  if has_green && has_white && n == 2 { return "green_over_white".into(); }
+  if has_red && has_white && n == 2 { return "red_over_white".into(); }
+  if has_red && has_green && !has_white { return "sidelights".into(); }
+  "multi_color".into()
+}
+
+/// COLREGs-aware fishing engagement arbitration ("appearance fishing hull != legal fishing operation").
+/// Inputs are ONLY sensor-level fused track attributes (vision appearance class, LightColor-derived
+/// pattern, day_shape, AIS radio nav_status, and fused ground speed SOG) — never scenario ground truth.
+/// Safety rule: AIS nav_status=7 is an authoritative vessel fishing declaration; when AIS explicitly
+/// reports ordinary underway (nav_status=0) at transit speed, appearance-only fishing hulls are NOT
+/// treated as engaged fishing unless corroborated by fishing light stack or day shape at operation speed.
+fn arbitrate_track_fishing(vis: Option<(&str, &str, &str)>, ais_nav: Option<i32>, ais_fish: bool, sog_ms: f64) -> (bool, String, String) {
+  let sog = sog_ms.max(0.0);
+  if ais_nav == Some(7) {
+    return (true, "FishingEngaged".into(), "ais_nav7_declared".into());
+  }
+  if ais_nav == Some(1) {
+    return (false, "AtAnchorOrMoored".into(), "ais_nav1_anchor".into());
+  }
+  if ais_fish && ais_nav != Some(0) {
+    return (true, "FishingEngaged".into(), "ais_fish_flag".into());
+  }
+  let (vkind, pattern, dshape) = match vis {
+    Some(v) => v,
+    None => {
+      if ais_nav == Some(0) {
+        return (false, "PowerDrivenUnknown".into(), "ais0_no_vis".into());
+      }
+      return (false, "UnknownVessel".into(), "no_vis_observed".into());
+    }
+  };
+  let night_fish_light = pattern == "red_over_white" || pattern == "green_over_white";
+  let fish_day_shape = matches!(dshape, "two_cones_apex_together" | "two_cones" | "fishing_two_cones");
+  let appearance_fish = vkind == "FishingEngaged";
+
+  if ais_nav == Some(0) {
+    if night_fish_light || fish_day_shape {
+      if sog <= 4.6 { return (true, "FishingEngaged".into(), "lights_or_shape_override_ais0".into()); }
+      return (false, "PowerDrivenUnknown".into(), "fast_ais0_transit_conflict".into());
+    }
+    return (false, non_fish_kind_name(vkind), "ais0_transit_overrides_appearance".into());
+  }
+  if night_fish_light || fish_day_shape {
+    if sog <= 5.2 {
+      return (true, "FishingEngaged".into(), if night_fish_light { "fishing_light_pattern" } else { "fishing_day_shape" }.into());
+    }
+    return (false, "PowerDrivenUnknown".into(), "fish_signal_but_high_sog".into());
+  }
+  if appearance_fish {
+    if sog <= 3.2 { return (true, "FishingEngaged".into(), "appearance_low_sog_uncorroborated".into()); }
+    return (false, "PowerDrivenUnknown".into(), "appearance_only_high_sog_rejected".into());
+  }
+  (false, non_fish_kind_name(vkind), "vision_non_fishing_class".into())
 }
 
 /// Run Step 3 perception: raw plots or NMEA/N2K frames -> Rust fusion -> TrackManager
@@ -276,6 +421,9 @@ fn run_perception(req: &Json, ts_ms: u64) -> (String, Option<String>) {
 
   let mode = perc().mode;
   let mut raw_obs: Vec<Observation> = Vec::new();
+  let mut vis_attrs: Vec<VisAttr> = Vec::new();
+  // Light-only night detections without a visible waterline carry bearing + light attributes but NO range
+  let mut vis_brg_attrs: Vec<(f64, String, String, String)> = Vec::new();
   if mode == 1 {
     if let Some(arr) = req.get("raw_plots").and_then(|a| a.as_arr()) {
       for p in arr {
@@ -287,11 +435,44 @@ fn run_perception(req: &Json, ts_ms: u64) -> (String, Option<String>) {
             let mut o = ais_observation(mmsi, pos, p.num_or("sog_ms", 0.0), p.num_or("cog_deg", 0.0), p.num_or("heading_deg", p.num_or("cog_deg", 0.0)));
             if mmsi == 0 { o.mmsi = None; }
             if let Some(c) = p.get("confidence").and_then(|v| v.as_f64()) { o.confidence = c.clamp(0.1, 0.99); }
-            if mmsi > 0 { perc().fish_map.insert(mmsi, p.bool_or("is_fishing", false)); }
+            if mmsi > 0 {
+              perc().fish_map.insert(mmsi, p.bool_or("is_fishing", false));
+              let ns = p.get("nav_status").and_then(|v| v.as_f64()).unwrap_or(if p.bool_or("is_fishing", false) { 7.0 } else { 0.0 });
+              perc().nav_map.insert(mmsi, ns);
+            }
             raw_obs.push(o);
           }
-          "vision" => {
-            raw_obs.push(vision_observation(&own_vs, p.num_or("bearing_rel_deg", 0.0), p.num_or("range_m", 500.0), p.num_or("confidence", 0.7)));
+          "vision" | "vision_v2" => {
+            let is_v2 = kind == "vision_v2";
+            let brg_v = p.num_or("bearing_rel_deg", 0.0);
+            let range_opt = p.get("range_m").and_then(|v| v.as_f64())
+              .or_else(|| p.get("ipm_range_coarse_m").and_then(|v| v.as_f64()))
+              .filter(|r| r.is_finite() && *r >= 15.0 && *r <= 4000.0);
+            if let Some(rng_v) = range_opt {
+              let rng_v = rng_v.clamp(15.0, 4000.0);
+              // Coarse IPM vision range must never dominate radar in TrackManager -> cap confidence for vision_v2
+              let conf_v = if is_v2 { p.num_or("confidence", 0.45).clamp(0.22, 0.62) } else { p.num_or("confidence", 0.7) };
+              raw_obs.push(vision_observation(&own_vs, brg_v, rng_v, conf_v));
+              if is_v2 {
+                let vkind = p.str_or("vision_kind", p.str_or("marine_kind", p.str_or("kind_label", "UnknownVessel"))).to_string();
+                let day_shape = p.str_or("day_shape", "unknown").to_string();
+                let pattern = match p.get("light_pattern").and_then(|v| v.as_str()) {
+                  Some(s) if !s.is_empty() => s.to_string(),
+                  _ => pattern_from_lights(p.get("lights")),
+                };
+                let pos = dead_reckon(own_vs.position, norm_deg(own_vs.heading_deg + brg_v), rng_v);
+                vis_attrs.push(VisAttr { pos, vkind, pattern, day_shape });
+              }
+            } else if is_v2 {
+              // Bearing-only light observation: NEVER inject a fabricated range into TrackManager; associate by bearing below.
+              let vkind = p.str_or("vision_kind", p.str_or("marine_kind", p.str_or("kind_label", "UnknownVessel"))).to_string();
+              let day_shape = p.str_or("day_shape", "unknown").to_string();
+              let pattern = match p.get("light_pattern").and_then(|v| v.as_str()) {
+                Some(s) if !s.is_empty() => s.to_string(),
+                _ => pattern_from_lights(p.get("lights")),
+              };
+              vis_brg_attrs.push((brg_v, vkind, pattern, day_shape));
+            }
           }
           _ => {
             raw_obs.push(radar_observation(&own_vs, p.num_or("bearing_deg", oh), p.num_or("range_m", 500.0), p.num_or("snr_db", 10.0)));
@@ -356,10 +537,41 @@ fn run_perception(req: &Json, ts_ms: u64) -> (String, Option<String>) {
     // Dead-reckon track forward from last measurement timestamp to current cycle
     let dr_s = age_s.clamp(0.0, 30.0);
     if dr_s > 0.3 && sog > 0.05 { pos = dead_reckon(pos, cog, sog * dr_s); }
+
+    // Associate vision_v2 appearance / LightColor pattern / day_shape to the fused track (spatial gate 95 m)
+    perc().vis_attr_map.retain(|_, v| now_ts.saturating_sub(v.0) <= 20_000);
+    let mut best_va: Option<&VisAttr> = None;
+    let mut best_d = 95.0;
+    for va in &vis_attrs {
+      let d = distance_m(pos, va.pos);
+      if d < best_d { best_d = d; best_va = Some(va); }
+    }
+    if let Some(va) = best_va {
+      perc().vis_attr_map.insert(t.track_id, (now_ts, va.vkind.clone(), va.pattern.clone(), va.day_shape.clone()));
+    } else if !vis_brg_attrs.is_empty() {
+      // Match bearing-only light observations to an existing track within angular tolerance
+      let trk_abs_brg = bearing_deg(own_vs.position, pos);
+      let mut best_b: Option<&(f64, String, String, String)> = None;
+      let mut best_bd = 4.5;
+      for bv in &vis_brg_attrs {
+        let abs_b = norm_deg(own_vs.heading_deg + bv.0);
+        let bd = angle_diff_deg(trk_abs_brg, abs_b).abs();
+        if bd < best_bd { best_bd = bd; best_b = Some(bv); }
+      }
+      if let Some(bv) = best_b {
+        perc().vis_attr_map.insert(t.track_id, (now_ts, bv.1.clone(), bv.2.clone(), bv.3.clone()));
+      }
+    }
+    let cached_vis = perc().vis_attr_map.get(&t.track_id).filter(|v| now_ts.saturating_sub(v.0) <= 15_000).cloned();
+
     let mmsi_u = t.mmsi.unwrap_or(0);
-    let is_fish = if mmsi_u > 0 { perc().fish_map.get(&mmsi_u).copied().unwrap_or(false) } else { false };
+    let ais_nav = if mmsi_u > 0 { perc().nav_map.get(&mmsi_u).copied().map(|x| x as i32) } else { None };
+    let ais_fish = if mmsi_u > 0 { perc().fish_map.get(&mmsi_u).copied().unwrap_or(false) } else { false };
+    let vis_tup: Option<(&str, &str, &str)> = cached_vis.as_ref().map(|v| (v.1.as_str(), v.2.as_str(), v.3.as_str()));
+    let (is_fish, marine_kind, arb_reason) = arbitrate_track_fishing(vis_tup, ais_nav, ais_fish, sog);
+    let nav_status_out = if is_fish { 7 } else { ais_nav.unwrap_or(0) };
     let src = if t.mmsi.is_some() { "ais" } else { "radar" };
-    items.push(obs_to_json(src, mmsi_u as u64, pos.lat, pos.lon, sog, cog, cog, is_fish));
+    items.push(obs_to_json_full(src, mmsi_u as u64, pos.lat, pos.lon, sog, cog, nav_status_out, is_fish, &marine_kind, cached_vis.as_ref().map(|v| v.2.as_str()).unwrap_or("none"), cached_vis.as_ref().map(|v| v.3.as_str()).unwrap_or("unknown"), &arb_reason));
   }
   perc().last_fused_count = items.len();
   perc().last_raw_count = n_raw;
@@ -374,6 +586,82 @@ fn run_perception(req: &Json, ts_ms: u64) -> (String, Option<String>) {
   } else { None };
 
   (format!("[{}]", items.join(",")), own_json)
+}
+
+fn obs_target_key(o: &Json, idx: usize) -> u64 {
+  match o.get("mmsi").and_then(|x| x.as_f64()) {
+    Some(m) if m > 0.0 => m as u64,
+    _ => 10_000_000 + idx as u64,
+  }
+}
+
+fn sample_series_at_ms(series: &VecDeque<(u64, f64, f64, f64, f64, f64)>, t: u64) -> (f64, f64, f64, f64, f64) {
+  if t <= series.front().unwrap().0 {
+    let s = series.front().unwrap();
+    return (s.1, s.2, s.3, s.4, s.5);
+  }
+  if t >= series.back().unwrap().0 {
+    let s = series.back().unwrap();
+    return (s.1, s.2, s.3, s.4, s.5);
+  }
+  let n = series.len();
+  for i in 0..n.saturating_sub(1) {
+    let a = &series[i];
+    let b = &series[i + 1];
+    if t >= a.0 && t <= b.0 {
+      let span = (b.0 - a.0).max(1) as f64;
+      let f = (t - a.0) as f64 / span;
+      let lerp = |x: f64, y: f64| x + (y - x) * f;
+      let dh = angle_diff_deg(b.5, a.5);
+      return (lerp(a.1, b.1), lerp(a.2, b.2), lerp(a.3, b.3), lerp(a.4, b.4), norm_deg(a.5 + dh * f));
+    }
+  }
+  let s = series.back().unwrap();
+  (s.1, s.2, s.3, s.4, s.5)
+}
+
+/// Bridge-owned history in FIXED local NED frame (target ground position in origin frame).
+/// Upstream `target_hist` stores moving-ownship-relative positions on every control tick (0.1 s), which
+/// both contaminates target displacement with ownship motion and feeds 2.4 s of ticks into a GRU trained
+/// on 24 s @ 2 s cadence. Here we resample linearly onto exact 2.000 s grid points; upstream
+/// `eval_candidate_batch` / `step_shielded_json` then append the current observation -> exact 2 s cadence.
+fn gru_record_and_resample(p: &mut PolicyBridge, req: &Json, ts_ms: u64, shield_mode: bool) {
+  if !p.use_gru || p.gru.is_none() { return; }
+  let origin = p.shield_brain.brain.origin;
+  if ts_ms != p.gru_last_rec_ts || p.gru_last_rec_ts == 0 {
+    if let Some(arr) = req.get("observations").and_then(|o| o.as_arr()) {
+      for (idx, o) in arr.iter().enumerate() {
+        let key = obs_target_key(o, idx);
+        let lat = o.num_or("lat", origin.lat);
+        let lon = o.num_or("lon", origin.lon);
+        let ned = to_local_ned(origin, GeoPoint { lat, lon });
+        let sog = o.num_or("sog_ms", 0.0).max(0.0);
+        let cog = norm_deg(o.num_or("cog_deg", 0.0));
+        let thdg = norm_deg(o.num_or("heading_deg", cog));
+        let vn = cog.to_radians().cos() * sog;
+        let ve = cog.to_radians().sin() * sog;
+        let entry = p.gru_hist.entry(key).or_default();
+        if entry.back().map(|b| b.0 >= ts_ms).unwrap_or(false) {
+          while entry.back().map(|b| b.0 >= ts_ms).unwrap_or(false) { entry.pop_back(); }
+        }
+        entry.push_back((ts_ms, ned.x, ned.y, vn, ve, thdg));
+        while entry.len() > 48 || entry.front().map(|f| ts_ms.saturating_sub(f.0) > 45_000).unwrap_or(false) { entry.pop_front(); }
+      }
+    }
+    p.gru_last_rec_ts = ts_ms;
+  }
+  let n_past = if shield_mode { 10 } else { 11 };
+  let mut new_map: HashMap<u64, VecDeque<(f64, f64, f64, f64, f64)>> = HashMap::new();
+  for (key, series) in p.gru_hist.iter() {
+    if series.is_empty() { continue; }
+    let mut dq = VecDeque::with_capacity(12);
+    for k in (1..=n_past).rev() {
+      let t_target = ts_ms.saturating_sub(k as u64 * 2000);
+      dq.push_back(sample_series_at_ms(series, t_target));
+    }
+    new_map.insert(*key, dq);
+  }
+  p.shield_brain.brain.target_hist = new_map;
 }
 
 fn select_policy_proposal(p: &mut PolicyBridge, req: &Json) -> (f64, f64) {
@@ -411,6 +699,7 @@ fn select_policy_proposal(p: &mut PolicyBridge, req: &Json) -> (f64, f64) {
     }
   }
   let min_cpa = p.shield_brain.shield.cfg.min_cpa_m;
+  gru_record_and_resample(p, req, req.num_or("ts_ms", 0.0).max(0.0) as u64, false);
   let eval_s = format!(
     "{{\"own\":{{\"lat\":{},\"lon\":{},\"heading_deg\":{},\"cog_deg\":{},\"sog_ms\":{}}},\"observations\":{},\"min_cpa_m\":{},\"cruise_speed_ms\":{},\"candidates\":[{}]}}",
     lat, lon, heading_deg, heading_deg, sog_ms, observations_json_array(req), min_cpa, cruise, cands.join(",")
@@ -462,12 +751,16 @@ fn select_policy_proposal(p: &mut PolicyBridge, req: &Json) -> (f64, f64) {
 fn observations_json_array(req: &Json) -> String {
   match req.get("observations").and_then(|o| o.as_arr()) {
     Some(arr) => {
-      let items: Vec<String> = arr.iter().map(|o| format!(
-        "{{\"source\":\"{}\",\"mmsi\":{},\"lat\":{},\"lon\":{},\"sog_ms\":{},\"cog_deg\":{},\"heading_deg\":{},\"nav_status\":{},\"is_fishing\":{}}}",
-        o.str_or("source", "ais"), o.num_or("mmsi", 0.0) as u64, o.num_or("lat", 30.0), o.num_or("lon", 120.0),
-        o.num_or("sog_ms", 0.0), o.num_or("cog_deg", 0.0), o.num_or("heading_deg", 0.0),
-        o.num_or("nav_status", 0.0), o.bool_or("is_fishing", false)
-      )).collect();
+      let items: Vec<String> = arr.iter().map(|o| {
+        let mmsi = o.num_or("mmsi", 0.0) as u64;
+        let mf = if mmsi > 0 { format!("\"mmsi\":{},", mmsi) } else { String::new() };
+        format!(
+          "{{\"source\":\"{}\",{}\"lat\":{},\"lon\":{},\"sog_ms\":{},\"cog_deg\":{},\"heading_deg\":{},\"nav_status\":{},\"is_fishing\":{}}}",
+          o.str_or("source", "ais"), mf, o.num_or("lat", 30.0), o.num_or("lon", 120.0),
+          o.num_or("sog_ms", 0.0), o.num_or("cog_deg", 0.0), o.num_or("heading_deg", 0.0),
+          o.num_or("nav_status", 0.0), o.bool_or("is_fishing", false)
+        )
+      }).collect();
       format!("[{}]", items.join(","))
     }
     None => "[]".into(),
@@ -507,6 +800,7 @@ fn step_policy(req: &Json, input: &str) -> String {
         "{{\"policy_proposal\":{{\"heading_deg\":{:.4},\"speed_ms\":{:.4},\"inference_ms\":0.0}},{}",
         ah_hdg, ah_spd, &input[start + 1..]
       );
+      gru_record_and_resample(pb(), req, ts_ms, true);
       let out = match parse_json(&aug) {
         Ok(j) => pb().shield_brain.step_shielded_json(&j),
         Err(_) => "{\"ok\":false,\"error\":\"policy aug parse failed\"}".into(),
@@ -519,13 +813,14 @@ fn step_policy(req: &Json, input: &str) -> String {
         let d_spd = v.num_or("desired_speed_ms", b_spd);
         let xte = v.num_or("xte_m", 0.0);
         let cpa_m = v.num_or("closest_cpa_m", 9999.0).min(500.0);
+        let (gru_on, gru_hd, gru_kn) = { let p = pb(); (p.gru.is_some() && p.use_gru, p.gru.as_ref().map(|g| g.gru.hidden_dim).unwrap_or(0), p.gru_hist.len()) };
         let expl = format!("SimplexShield [{}] AH=({:.1}°, {:.2}m/s) BC=({:.1}°, {:.2}m/s) 原因={} 干预={}",
           if v.bool_or("shield_using_baseline", false) { "BC 基线接管" } else { "AH 学习策略放行" },
           ah_hdg, ah_spd, b_hdg, b_spd, v.str_or("shield_reason", "NONE"), v.num_or("shield_intervention_count", 0.0) as u64);
         let extra = format!(
-          "\"objectives\":{{\"waypoint\":{:.4},\"speed\":{:.4},\"cpa\":{:.4},\"colregs\":0.0,\"fuel\":{:.4},\"smooth\":0.0}},\"explanation\":{},\"limited\":false,\"closest_tcpa_s\":60.0",
+          "\"objectives\":{{\"waypoint\":{:.4},\"speed\":{:.4},\"cpa\":{:.4},\"colregs\":0.0,\"fuel\":{:.4},\"smooth\":0.0}},\"explanation\":{},\"limited\":false,\"closest_tcpa_s\":60.0,\"gru_enabled\":{},\"gru_hdim\":{},\"gru_track_keys\":{}",
           ((d_spd - b_spd) * 0.3).clamp(-0.4, 0.4), ((d_spd - b_spd) / 5.0).clamp(-0.2, 0.2), ((cpa_m - 150.0) / 300.0).clamp(-0.5, 0.5),
-          ((b_spd - d_spd) / 10.0).clamp(-0.2, 0.2), json_str(&expl)
+          ((b_spd - d_spd) / 10.0).clamp(-0.2, 0.2), json_str(&expl), gru_on, gru_hd, gru_kn
         );
         let _ = xte;
         return append_json_fields(&out, &extra);
@@ -586,10 +881,41 @@ fn fmt_lon_dm(lon: f64) -> (String, String) {
 
 fn handle_tool_request(req: &Json, msg_type: &str) -> Option<String> {
   match msg_type {
+    "gru_predict" => {
+      let hdg = req.num_or("own_hdg_deg", 0.0);
+      let mut samples: Vec<(f64, f64, f64, f64, f64)> = Vec::new();
+      if let Some(arr) = req.get("samples").and_then(|a| a.as_arr()) {
+        for s in arr {
+          samples.push((
+            s.idx(0).and_then(|x| x.as_f64()).unwrap_or(0.0),
+            s.idx(1).and_then(|x| x.as_f64()).unwrap_or(0.0),
+            s.idx(2).and_then(|x| x.as_f64()).unwrap_or(0.0),
+            s.idx(3).and_then(|x| x.as_f64()).unwrap_or(0.0),
+            s.idx(4).and_then(|x| x.as_f64()).unwrap_or(hdg),
+          ));
+        }
+      }
+      let pr = pb().gru.clone().or_else(|| TrajPredictor::from_text(GRU_H64_TXT).ok().map(Arc::new));
+      match pr {
+        Some(pr) => {
+          let mp = pr.predict_samples(hdg, &samples);
+          let vn0 = samples.last().map(|s| s.2).unwrap_or(0.0);
+          let ve0 = samples.last().map(|s| s.3).unwrap_or(0.0);
+          let path = pr.path_offsets_5s(&mp, vn0, ve0, true);
+          let path_json: Vec<String> = path.iter().map(|(n, e)| format!("[{:.4},{:.4}]", n, e)).collect();
+          let mode60: Vec<String> = (0..3).map(|k| { let (n, e) = mp.mode_pos_at(vn0, ve0, k, 5); format!("[{:.3},{:.3}]", n, e) }).collect();
+          Some(format!(
+            "{{\"ok\":true,\"hdim\":{},\"seq_len\":{},\"probs\":[{:.5},{:.5},{:.5}],\"mode60_pos\":[{}],\"path_5s_n\":{},\"path_5s\":[{}]}}",
+            pr.gru.hidden_dim, pr.seq_len, mp.probs[0], mp.probs[1], mp.probs[2], mode60.join(","), path.len(), path_json.join(",")
+          ))
+        }
+        None => Some("{\"ok\":false,\"error\":\"gru unavailable\"}".into()),
+      }
+    }
     "encode_nmea_own" => {
       let (la, ns) = fmt_lat_dm(req.num_or("lat", 30.0));
       let (lo, ew) = fmt_lon_dm(req.num_or("lon", 120.0));
-      let sog_kn = (req.num_or("sog_ms", 0.0) / 0.514444);
+      let sog_kn = req.num_or("sog_ms", 0.0) / 0.514444;
       let cog = req.num_or("cog_deg", 0.0);
       let hdg = req.num_or("heading_deg", cog);
       let rmc = build_sentence("GP", "RMC", &["120000.00", "A", &la, &ns, &lo, &ew, &format!("{:.2}", sog_kn), &format!("{:.2}", cog), "120126", ""]);
@@ -701,10 +1027,23 @@ fn dispatch_line(input: &str) -> String {
       }
       format!("{{\"ok\":true,\"policy_enabled\":{},\"mode\":{}}}", pb().enabled, pb().mode)
     }
+    "policy_probe" => {
+      let p = pb();
+      let ctx: Vec<f32> = req.as_ref().and_then(|r| r.get("ctx")).and_then(|v| v.as_arr()).map(|a| a.iter().filter_map(|x| x.as_f64()).map(|v| v as f32).collect()).unwrap_or_else(|| vec![0.0; 12]);
+      if let Some(model) = &p.model {
+        if let PolicyModel::Weight { policy, .. } = model {
+          let raw = policy.forward(&ctx);
+          let arr_s = raw.iter().map(|v| format!("{:.6}", *v as f64)).collect::<Vec<_>>().join(",");
+          return format!("{{\"ok\":true,\"use_ppo_base\":{},\"raw\":[{}]}}", p.use_ppo_base, arr_s);
+        }
+      }
+      format!("{{\"ok\":false,\"error\":\"weight policy not loaded\"}}")
+    }
     "policy_status" => {
       let p = pb();
-      format!("{{\"ok\":true,\"policy_enabled\":{},\"use_shield\":{},\"mode\":{},\"step_ctr\":{},\"shield_interventions\":{}}}",
-        p.enabled, p.use_shield, p.mode, p.step_ctr, p.shield_brain.shield.intervention_count)
+      format!("{{\"ok\":true,\"policy_enabled\":{},\"use_shield\":{},\"mode\":{},\"step_ctr\":{},\"shield_interventions\":{},\"use_gru\":{},\"use_ppo_base\":{},\"gru_loaded\":{},\"gru_hdim\":{},\"gru_track_keys\":{}}}",
+        p.enabled, p.use_shield, p.mode, p.step_ctr, p.shield_brain.shield.intervention_count,
+        p.use_gru, p.use_ppo_base, p.gru.is_some(), p.gru.as_ref().map(|g| g.gru.hidden_dim).unwrap_or(0), p.gru_hist.len())
     }
     other => {
       if let Some(r) = &req {

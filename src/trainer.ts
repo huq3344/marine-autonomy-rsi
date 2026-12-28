@@ -12,7 +12,7 @@ import { FAMILIES, generateScenario, mutateScenario, RNG, makeFault, ALL_FAULTS,
 import { WasmBridge, runEpisode, emptyAcc, pushAcc, accSummary, type RunAcc, type RunSummary } from './rsi/evaluator.ts';
 import {
   GENE_BOUNDS, DEFAULT_LAB_CONFIG, fullLabConfig, geneDist, policyBlockFromGene, normalizeGene,
-  baseGene, mutateGene, crossoverGene, deGene, type Gene,
+  baseGene, mutateGene, crossoverGene, deGene, ppoOriginPolicyFields, type Gene,
 } from './rsi/genes.ts';
 import {
   BLIND_CORE_N, blindSpecAt, maskFromOutcome, summaryFromPer, pairedBlindStats, blindPreScreen,
@@ -102,7 +102,7 @@ interface Meta {
 }
 
 function initialMeta(): Meta {
-  const champion = normalizeGene(SEED_CHAMPION_GENE);
+  const champion = normalizeGene({ ...SEED_CHAMPION_GENE, ...ppoOriginPolicyFields() });
   return {
     initialized: true,
     running: false,
@@ -115,7 +115,7 @@ function initialMeta(): Meta {
     famWeights: FAMILIES.map(() => 1),
     elites: [{ gene: { ...champion }, reward: 0, gen: 0 }],
     cfg: { pop: 8, trainN: 24, valN: 200, sliceEpisodes: 4, usv30Monitor: true },
-    protocolVersion: 4,
+    protocolVersion: 5,
     blindStage: 'incumbent', blindCands: [], blindBi: 0, blindIncPer: [],
     blindPrePer: [], blindFinalIdx: [], blindFinalPer: [],
     blindResultsFinal: [], blindPassed: [], lastBlindGate: null,
@@ -185,28 +185,32 @@ export class RsiTrainer {
       if (!Array.isArray((merged as any)[ak])) (merged as any)[ak] = Array.isArray((base as any)[ak]) ? [...(base as any)[ak]] : [];
     }
     // Protocol migration: restart in-progress generation cleanly whenever evaluation regime changes
-    if (m.protocolVersion !== 4) {
-      merged.protocolVersion = 4;
+    if (m.protocolVersion !== 5) {
+      merged.protocolVersion = 5;
       merged.cfg = { ...merged.cfg, pop: 8, trainN: 24, valN: 200 };
       merged.phase = 'prepare';
       merged.ci = 0; merged.si = 0; merged.vi = 0; merged.trainCount = 0;
       merged.tStats = []; merged.tAcc = emptyAcc();
       merged.pop = [];
+      // PPO pretrain + ES refine: start champion policy at exact PPO-pretrained point (z=0, cost_scale=1),
+      // keeping learned hull LabConfig parameters from previous protocol champion.
+      merged.champion = normalizeGene({ ...merged.champion, ...ppoOriginPolicyFields() });
+      merged.elites = [{ gene: { ...merged.champion }, reward: 0, gen: merged.genCompleted }];
       merged.blindStage = 'incumbent'; merged.blindCands = []; merged.blindBi = 0;
       merged.blindIncPer = []; merged.blindPrePer = []; merged.blindFinalIdx = []; merged.blindFinalPer = [];
       merged.blindResultsFinal = []; merged.blindPassed = []; merged.usvQueue = []; merged.usvIdx = 0;
       merged.usvResults = []; merged.usvAcc = emptyAcc(); merged.usvCurFailIdx = [];
-      // Champion cache must be re-measured under raw-plot TrackManager fusion for exact pairing
+      // Champion cache must be re-measured under new GRU+PPO+penalty regime for exact paired comparison
       merged.champBlind = null; merged.champUsv = null;
       merged.mutScale = Math.max(merged.mutScale, 0.14);
       merged.autoSliceEpisodes = Math.min(merged.autoSliceEpisodes || 4, 4);
       merged.lastError = null; merged.consecutiveErrors = 0;
-      const restLessons = Array.isArray(merged.lessons) ? merged.lessons.filter((l) => l.tag !== 'protocol-v4') : [];
+      const restLessons = Array.isArray(merged.lessons) ? merged.lessons.filter((l) => l.tag !== 'protocol-v5') : [];
       merged.lessons = [{
-        id: `pv4-${Date.now()}`, gen: merged.generation, ts: new Date().toISOString(), kind: 'system',
-        title: '协议升级 v4（第三步）：原始点迹 TrackManager 融合感知 + 跨船型鲁棒训练闭环',
-        text: '传感器仿真不再直接下发已关联目标列表，而是输出含漏报（SNR/海杂波门限/木船弱反射间歇）、虚警（非相关海杂波点迹）、延迟（0.35s 管线延迟+2.1s 扫描周期）、遮挡（岛礁多边形阴影+大船上建遮挡）的雷达/视觉原始点迹与 AIS 广播，经 WASM 桥送入 Rust fusion/tracker.rs 的 TrackManager 关联滤波、非 AIS 航迹滑窗测速与航位推算后，才进入学习策略+SimplexShield 决策。盲测与 USV-30 保持 6.5m 基准船型固定考题，但所有参与方（现任与候选）在完全相同的点迹随机种子实现（共同随机数 CRN）下配对；训练批次 20% 槽位注入辨识出的 12m/18m/26m 跨船型水动力参数（同样按槽位共享配对）。v3→v4 迁移保留当前冠军基因，清空旧盲测/USV30 缓存并在新感知链路下重测现任基线。',
-        tag: 'protocol-v4',
+        id: `pv5-${Date.now()}`, gen: merged.generation, ts: new Date().toISOString(), kind: 'system',
+        title: '协议升级 v5（第四步）：GRU(h64) 轨迹预测进候选/护盾 + 本地 PPO 预训种子 + ES 子空间精调 + 护盾干预小惩罚',
+        text: 'WASM 桥内嵌离线训练的 64 隐层三模态 GRU（w/τ/vscale 物理先验解码）并赋给 LabBrain.predictor，桥内以固定 NED 系 2.000s 重采样目标运动学历史，使 eval_candidate_batch 候选推演与 SimplexShield 均消费 GRU 预测路径（替代纯恒速外推）。策略网络以本地 PPO 预训权重 policy_weight_ppo.best.txt 为精确 z=0 基座做子空间 ES 免梯度精调；适应度新增每次护盾干预扣 4 分（封顶 30 分，远低于碰撞 -220 分）。迁移保留冠军船体控制参数、重置策略基座到 PPO 原点并清空旧盲测/USV30 缓存，在固定密封盲测场景集（场景种子不变）与 USV-30 下重新配对测量现任冠军与候选。',
+        tag: 'protocol-v5',
       }, ...restLessons].slice(0, 160);
     }
     return merged;
@@ -1025,7 +1029,7 @@ export class RsiTrainer {
       if (path === '/reset-champion' && req.method === 'POST') {
         if (m.running) return json({ ok: false, error: '请先暂停训练再重置参数' }, 400);
         const body: any = await req.json().catch(() => ({}));
-        m.champion = normalizeGene(body?.useV6Default ? baseGene() : { ...SEED_CHAMPION_GENE });
+        m.champion = normalizeGene(body?.useV6Default ? { ...baseGene(), ...ppoOriginPolicyFields() } : { ...SEED_CHAMPION_GENE, ...ppoOriginPolicyFields() });
         m.champBlind = null; m.champUsv = null;
         m.mutScale = 0.14;
         m.consecutiveReject = 0;

@@ -21,7 +21,8 @@ if (arg && arg.startsWith('https://')) {
   browserTargetBase = arg;
   wsBaseForProbe = arg.replace('https://', 'wss://').replace('http://', 'ws://');
 } else {
-  const backendHost = '127.0.0.1', backendPort = 4948;
+  const bu = arg ? new URL(arg) : new URL('http://127.0.0.1:4948');
+  const backendHost = bu.hostname, backendPort = Number(bu.port || (bu.protocol === 'https:' ? 443 : 80));
   const mime = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.png': 'image/png', '.json': 'application/json', '.svg': 'image/svg+xml' };
   localServer = http.createServer((req, res) => {
     const u = new URL(req.url, 'http://local');

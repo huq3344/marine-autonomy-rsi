@@ -37,6 +37,8 @@ export interface PerceptionConfig {
   false_per_scan?: number;
   ais_period_s?: number;
   vision_enabled?: boolean;
+  /** Emit COLREGs-aware `vision_v2` EO plots (MarineTargetKind appearance, LightColor pattern, day_shape). Default true. */
+  vision_v2_enabled?: boolean;
   snr_min_db?: number;
 }
 
@@ -51,11 +53,12 @@ export const DEFAULT_PERCEPTION: Required<PerceptionConfig> = {
   false_per_scan: 0.32,
   ais_period_s: 6.0,
   vision_enabled: true,
+  vision_v2_enabled: true,
   snr_min_db: 11.0,
 };
 
-/** Protocol v4 training/blind perception: raw radar+EO+AIS plots fused by Rust TrackManager. */
-export const TRAIN_PERCEPTION: PerceptionConfig = { ...DEFAULT_PERCEPTION, enabled: true, mode: 'raw_plots' };
+/** Protocol v5 training/blind perception: raw radar + COLREGs vision_v2 + AIS plots fused by Rust TrackManager. */
+export const TRAIN_PERCEPTION: PerceptionConfig = { ...DEFAULT_PERCEPTION, enabled: true, mode: 'raw_plots', vision_v2_enabled: true };
 
 function normDeg(d: number): number { return ((d % 360) + 360) % 360; }
 function wrapRad(r: number): number { return Math.atan2(Math.sin(r), Math.cos(r)); }
@@ -94,11 +97,31 @@ export class RawPlotGenerator {
   private falseNo = 60;
   private delayQueue: Array<{ deliverAtS: number; plots: any[] }> = [];
   private br: WasmBridge | null;
+  // Dedicated RNG for vision_v2 appearance/lights/shapes so radar & AIS `this.rng` draw sequences never shift.
+  private vrng: RNG;
+  private vkindCache = new Map<number, string>();
 
   constructor(seed: number, cfg?: PerceptionConfig, br?: WasmBridge) {
     this.cfg = { ...DEFAULT_PERCEPTION, ...(cfg ?? {}) };
     this.rng = new RNG(seed >>> 0 || 12345);
+    this.vrng = new RNG(((seed >>> 0) ^ 0x5A17C0DE) >>> 0 || 54321);
     this.br = br ?? null;
+  }
+
+  /** Simulated EO camera hull-appearance recognition (Deliberately != legal fishing status: a fishing-type
+   *  hull still looks like a fishing boat while steaming to the fishing grounds). */
+  private appearanceKindForTarget(tg: any, i: number): string {
+    if (this.vkindCache.has(i)) return this.vkindCache.get(i)!;
+    const kind = tg.kind ?? 'small';
+    const r = this.vrng.next();
+    let base = 'PowerDrivenUnknown';
+    if (kind === 'fishing' || kind === 'wooden_fishing') base = r < 0.85 ? 'FishingEngaged' : (r < 0.93 ? 'SmallCraftKayak' : 'PowerDrivenUnknown');
+    else if (kind === 'cargo') base = r < 0.90 ? 'CargoOrTanker' : 'PowerDrivenUnknown';
+    else if (kind === 'workboat') base = r < 0.65 ? 'PowerDrivenUnknown' : (r < 0.80 ? 'ConstrainedDraftOrRam' : (r < 0.92 ? 'FishingEngaged' : 'UnknownVessel'));
+    else if (kind === 'fish_cage' || kind === 'buoy_array' || kind === 'net_marker') base = r < 0.88 ? 'BuoyOrMarker' : 'UnknownVessel';
+    else base = r < 0.32 ? 'SmallCraftKayak' : 'PowerDrivenUnknown';
+    this.vkindCache.set(i, base);
+    return base;
   }
 
   /** Produce raw plots (and NMEA/N2K bus strings when mode==='nmea') at simulation time t. */
@@ -246,7 +269,8 @@ export class RawPlotGenerator {
       const hdg = normDeg(cog + this.rng.gauss(1.2));
       const isFish = !!(tg.engaged_fishing ?? (kind === 'fishing' || kind === 'wooden_fishing'));
       if (cfg.mode === 'raw_plots') {
-        rawPlots.push({ kind: 'ais', mmsi, lat: g.lat_deg, lon: g.lon_deg, sog_ms: sog, cog_deg: cog, heading_deg: hdg, is_fishing: isFish, confidence: 0.94 });
+        const navStatus = Number(tg.nav_status ?? tg.ais_nav_status ?? (sog < 0.2 ? 1 : isFish ? 7 : 0));
+        rawPlots.push({ kind: 'ais', mmsi, lat: g.lat_deg, lon: g.lon_deg, sog_ms: sog, cog_deg: cog, heading_deg: hdg, is_fishing: isFish, nav_status: navStatus, confidence: 0.94 });
       } else if (br) {
         const enc = br.request({ type: 'encode_ais_vdm', mmsi, lat: g.lat_deg, lon: g.lon_deg, sog_ms: sog, cog_deg: cog, heading_deg: hdg, nav_status: tg.nav_status ?? (sog < 0.2 ? 1 : isFish ? 7 : 0) });
         if (enc.vdm) ioLines.push(enc.vdm);
@@ -258,7 +282,9 @@ export class RawPlotGenerator {
     if (cfg.vision_enabled && visNm >= 1.2 && t >= this.nextVisS - 1e-6) {
       this.nextVisS = t + 0.6;
       const maxVisM = Math.min(1900, visNm * 1852 * 0.72);
-      for (const tg of targets) {
+      for (let ti = 0; ti < targets.length; ti++) {
+        const tg = targets[ti];
+        const tkind = tg.kind ?? 'small';
         const dN = Number(tg.north_m) - Number(state.north_m);
         const dE = Number(tg.east_m) - Number(state.east_m);
         const rngM = Math.hypot(dN, dE);
@@ -269,10 +295,58 @@ export class RawPlotGenerator {
         const pDet = Math.min(0.93, 0.88 - waveHs * 0.06);
         if (!this.rng.chance(pDet)) continue;
         if (cfg.mode === 'raw_plots') {
-          rawPlots.push({
-            kind: 'vision', bearing_rel_deg: relBrg + this.rng.gauss(0.85),
-            range_m: rngM * (1 + this.rng.gauss(0.09)), confidence: 0.62,
-          });
+          // Preserve exact `this.rng` draw order (bearing noise then range noise) for paired CRN compatibility
+          const bNoisy = relBrg + this.rng.gauss(0.85);
+          const rNoisy = rngM * (1 + this.rng.gauss(0.09));
+          if (cfg.vision_v2_enabled !== false) {
+            // Appearance (hull look), physical lamp switch state and day shape are SENSORY measurements.
+            // Physical lamps are lit according to lamp state (not the legal 'is_fishing' label) and may be missed;
+            // the bridge arbitrator combines lights + AIS nav_status + SOG to decide legal fishing status.
+            const vkindBase = this.appearanceKindForTarget(tg, ti);
+            const vkind = this.vrng.chance(0.06) ? 'UnknownVessel' : vkindBase;
+            const lampsFish = Boolean(tg.working_lights_on ?? ((tkind === 'fishing' || tkind === 'wooden_fishing') && tg.engaged_fishing !== false));
+            const lowLight = visNm < 3.5; // fog/dusk/night proxy: navigation & working lights become dominant signature
+            let lights: Array<{ color: string; bearing_offset_deg: number; confidence: number }> = [];
+            let lp = 'none';
+            let ds = 'unknown';
+            if (lowLight) {
+              if (this.vrng.chance(0.86)) {
+                if (lampsFish && this.vrng.chance(0.90)) {
+                  lp = ti % 2 === 0 ? 'green_over_white' : 'red_over_white';
+                  lights = lp === 'green_over_white'
+                    ? [{ color: 'Green', bearing_offset_deg: 0, confidence: 0.84 }, { color: 'White', bearing_offset_deg: 0.3, confidence: 0.85 }]
+                    : [{ color: 'Red', bearing_offset_deg: 0, confidence: 0.84 }, { color: 'White', bearing_offset_deg: 0.3, confidence: 0.85 }];
+                } else {
+                  // Ordinary power-driven navigation lights vs stern masthead depending on aspect
+                  const hdgT = normDeg(Number(tg.heading_rad ?? (Number(tg.heading_deg ?? tg.cog_deg ?? 0) * DEG2RAD)) * RAD2DEG);
+                  const aspect = Math.abs(((trueBrg - hdgT + 540) % 360) - 180);
+                  if (aspect > 135 || aspect < 35) {
+                    lp = 'single_white';
+                    lights = [{ color: 'White', bearing_offset_deg: 0, confidence: 0.8 }];
+                  } else {
+                    lp = 'sidelights';
+                    lights = [
+                      { color: 'Red', bearing_offset_deg: -1.1, confidence: 0.8 },
+                      { color: 'Green', bearing_offset_deg: 1.1, confidence: 0.8 },
+                      { color: 'White', bearing_offset_deg: 0, confidence: 0.78 },
+                    ];
+                  }
+                }
+              } else {
+                lp = 'none';
+              }
+            } else {
+              // Daytime: day shapes visible (with partial miss rate), electric lights not resolved
+              if (lampsFish && this.vrng.chance(0.72)) ds = 'two_cones_apex_together';
+              else ds = this.vrng.chance(0.25) ? 'none' : 'unknown';
+            }
+            rawPlots.push({
+              kind: 'vision_v2', bearing_rel_deg: bNoisy, range_m: rNoisy, ipm_range_coarse_m: rNoisy,
+              confidence: 0.45, vision_kind: vkind, lights, light_pattern: lp, day_shape: ds,
+            });
+          } else {
+            rawPlots.push({ kind: 'vision', bearing_rel_deg: bNoisy, range_m: rNoisy, confidence: 0.62 });
+          }
         } else if (br) {
           // EO detections forwarded into the ship's integrated nav bus as a low-priority MARPA track
           const brgAbs = normDeg(hdgCompassDeg + relBrg);

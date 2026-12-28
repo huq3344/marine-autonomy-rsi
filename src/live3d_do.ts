@@ -154,7 +154,8 @@ export class Live3D {
       const cache = await this.ctx.storage.get('live3dAisCache');
       if (cache) this.aisPoller.loadFromStorage(cache);
     } catch { /* optional */ }
-    await this.refreshChampion(true);
+    // Bounded wait on cold boot only; never let a busy trainer DO stall live supervisor boot / WS handshake.
+    await Promise.race([this.refreshChampion(true), new Promise<void>((r) => setTimeout(r, 1800))]);
     if (this.mode === 'chart' && (this.chartMode || !this.spec?.chart_meta)) {
       await this.loadChartScenario(this.chartAreaId);
     } else if (this.spec) {
@@ -187,7 +188,7 @@ export class Live3D {
     try {
       const ns = this.env.TRAINER;
       const stub = ns.get(ns.idFromName('global-rsi-trainer'));
-      const resp = await stub.fetch('https://internal/status');
+      const resp = await stub.fetch('https://internal/status', { signal: AbortSignal.timeout(4000) });
       if (resp.ok) {
         const st: any = await resp.json();
         if (st.champion && typeof st.champion === 'object') {
@@ -261,8 +262,10 @@ export class Live3D {
 
   private async loadScenario(sc: any, saveRecent = true): Promise<void> {
     const mySeq = ++this.loadSeq;
-    if (this.useLatestChampion || this.championFetchedAt === 0) {
-      await this.refreshChampion(true);
+    // Use cached champion gene immediately and refresh asynchronously. The global trainer DO runs long
+    // synchronous WASM batches; awaiting /status here used to freeze chart switches and live control for tens of seconds.
+    if (this.championFetchedAt === 0 || (this.useLatestChampion && Date.now() - this.championFetchedAt > 15000)) {
+      void this.refreshChampion(false);
     }
     if (mySeq !== this.loadSeq) return;
     const appliedGene: Gene = this.useLatestChampion ? { ...this.championGene } : { ...(this.championGene || baseGene()) };
