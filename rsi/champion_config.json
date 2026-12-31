@@ -1,12 +1,12 @@
 {
-  "updated_at": "2026-12-30T14:21:04.348Z",
+  "updated_at": "2026-12-31T04:22:04.292Z",
   "source": "cloudflare-durable-object-rsi",
   "architecture": "USV Sim Lab native RK4 (50Hz) + SensorSuite (TS) × marine-autonomy WASM (NDJSON in-memory bridge, TCP-equivalent)",
   "anti_cheat": "Decision layer consumes SensorObservation-derived fields only; truth used solely for metrics and NED/WGS84 conversion.",
-  "generation": 37,
-  "gen_completed": 36,
-  "total_episodes": 52864,
-  "sim_hours": 1990.33,
+  "generation": 41,
+  "gen_completed": 40,
+  "total_episodes": 55332,
+  "sim_hours": 2081.95,
   "mut_scale": 0.06,
   "hard_archive_size": 160,
   "last_generation_promoted": false,
@@ -254,8 +254,8 @@
   "last_ood_gate": {
     "checked": false,
     "n": 60,
-    "generation": 36,
-    "sensor_seed_offset": 74716,
+    "generation": 40,
+    "sensor_seed_offset": 75240,
     "seed_range_min": 150000000,
     "seed_range_max": 290000000,
     "intensity_range": [
@@ -301,12 +301,12 @@
       "label": "challenger_1_blind",
       "summary": {
         "n": 200,
-        "safety_pass": 188,
-        "strict_all": 188,
-        "final_wp_reached": 191,
-        "strict_goal": 180,
-        "native_pass": 191,
-        "collisions_episodes": 0,
+        "safety_pass": 183,
+        "strict_all": 183,
+        "final_wp_reached": 190,
+        "strict_goal": 175,
+        "native_pass": 189,
+        "collisions_episodes": 3,
         "fence_episodes": 2,
         "effective_voyage": 0,
         "effective_mission": 0,
@@ -315,14 +315,14 @@
         "effective_mission_rate": 0,
         "mean_low_speed_frac": 0,
         "mean_min_hull_gap_m": 0,
-        "v6Score": 191.325,
+        "v6Score": 186.5,
         "mean_max_xte_m": 0,
         "mean_min_range_m": 0,
-        "mean_reward": 111,
-        "valScore": 191.325,
+        "mean_reward": 107.25,
+        "valScore": 186.5,
         "fail_codes": {
-          "goal": 9,
-          "strict": 11
+          "goal": 10,
+          "strict": 15
         }
       }
     },
@@ -330,12 +330,12 @@
       "label": "challenger_2_blind",
       "summary": {
         "n": 200,
-        "safety_pass": 180,
-        "strict_all": 180,
-        "final_wp_reached": 191,
-        "strict_goal": 172,
+        "safety_pass": 183,
+        "strict_all": 183,
+        "final_wp_reached": 190,
+        "strict_goal": 175,
         "native_pass": 189,
-        "collisions_episodes": 2,
+        "collisions_episodes": 3,
         "fence_episodes": 2,
         "effective_voyage": 0,
         "effective_mission": 0,
@@ -344,14 +344,14 @@
         "effective_mission_rate": 0,
         "mean_low_speed_frac": 0,
         "mean_min_hull_gap_m": 0,
-        "v6Score": 183.725,
+        "v6Score": 186.5,
         "mean_max_xte_m": 0,
         "mean_min_range_m": 0,
-        "mean_reward": 105,
-        "valScore": 183.725,
+        "mean_reward": 107.25,
+        "valScore": 186.5,
         "fail_codes": {
-          "strict": 19,
-          "goal": 9
+          "strict": 15,
+          "goal": 10
         }
       }
     }
@@ -368,72 +368,55 @@
         "stats": {
           "n": 200,
           "champValScore": 185.55,
-          "candValScore": 191.325,
-          "meanDiffValScore": 5.775,
-          "ciLow95ValScore": 1.975,
-          "netGoalGain": 1,
-          "netSafetyGain": 6,
-          "familySafetyRegressions": 0,
-          "safetyNotWorse": true,
-          "ci_low95_cluster": 2.05
+          "candValScore": 186.5,
+          "meanDiffValScore": 0.95,
+          "ciLow95ValScore": -2.85,
+          "netGoalGain": 0,
+          "netSafetyGain": 1,
+          "familySafetyRegressions": 1,
+          "safetyNotWorse": false,
+          "ci_low95_cluster": -1.9
         },
-        "blind_pass": true,
-        "channel": "ci_significant",
+        "blind_pass": false,
+        "channel": "rejected",
         "reasons": [
-          "配对差值 +5.775 分，bootstrap 95% CI 下界 +1.975 > 0"
+          "盲测安全底线退化（净安全 1 局）",
+          "1 个场景族安全通过数下降",
+          "未达统计显著：差值 0.95 分（CI下界 -2.85），净增到港 0 局（需>=3）"
         ],
         "v6_overlay_pass": true,
         "safety_channel": {
-          "pass": true,
-          "channel": "net_safety_gain",
+          "pass": false,
+          "channel": "rejected",
           "reasons": [
-            "盲测净增安全 +6 局（>=3）且碰撞/越界零增加、场景族零退化、均值 +5.775 分"
+            "净安全通道拒绝：碰撞或越界局数高于现任"
           ]
         },
         "bridge_build_id": "bridge-v6-20261228-l0hull-cpa-ap9-final-default",
-        "usv_gate": {
-          "checked": true,
-          "pass": false,
-          "safety": 28,
-          "strict": 28,
-          "goal": 27,
-          "effective_voyage": 25,
-          "voyage_eligible": 27,
-          "voyage_completion_rate": 0.9259,
-          "mean_low_speed_frac": 0.003,
-          "mean_min_hull_gap_m": 298.1,
-          "champ_safety": 29,
-          "champ_strict": 29,
-          "champ_goal": 27,
-          "champ_voyage_completion_rate": 0.963,
-          "voyage_gate_pass": false,
-          "non_regression_pass": false,
-          "min_voyage_completion_rate": 0.95
-        }
+        "usv_gate": null
       },
       {
         "label": "challenger_2_blind",
         "stats": {
           "n": 200,
           "champValScore": 185.55,
-          "candValScore": 183.725,
-          "meanDiffValScore": -1.825,
-          "ciLow95ValScore": -6.65,
-          "netGoalGain": 1,
-          "netSafetyGain": -2,
-          "familySafetyRegressions": 2,
+          "candValScore": 186.5,
+          "meanDiffValScore": 0.95,
+          "ciLow95ValScore": -2.85,
+          "netGoalGain": 0,
+          "netSafetyGain": 1,
+          "familySafetyRegressions": 1,
           "safetyNotWorse": false,
-          "ci_low95_cluster": -7.375
+          "ci_low95_cluster": -3.8
         },
         "blind_pass": false,
         "channel": "rejected",
         "reasons": [
-          "盲测安全底线退化（净安全 -2 局）",
-          "2 个场景族安全通过数下降",
-          "未达统计显著：差值 -1.825 分（CI下界 -6.65），净增到港 1 局（需>=3）",
-          "有效任务完成局数低于现任（172 < 174）"
+          "盲测安全底线退化（净安全 1 局）",
+          "1 个场景族安全通过数下降",
+          "未达统计显著：差值 0.95 分（CI下界 -2.85），净增到港 0 局（需>=3）"
         ],
-        "v6_overlay_pass": false,
+        "v6_overlay_pass": true,
         "safety_channel": {
           "pass": false,
           "channel": "rejected",
