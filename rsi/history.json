@@ -1,7 +1,7 @@
 {
-  "updated_at": "2026-12-31T19:40:04.204Z",
-  "gen_completed": 44,
-  "total_episodes": 58030,
+  "updated_at": "2027-01-01T10:28:04.251Z",
+  "gen_completed": 48,
+  "total_episodes": 60638,
   "history": [
     {
       "gen": 1,
@@ -11290,6 +11290,1183 @@
         1.973,
         1.667,
         1.557
+      ],
+      "hard_archive_size": 160,
+      "injected_used": 0
+    },
+    {
+      "gen": 45,
+      "ts": "2026-12-31T23:22:04.287Z",
+      "promoted": false,
+      "winner_label": "incumbent_retained",
+      "mut_scale": 0.06,
+      "train_champion_valScore": 170.833,
+      "validation": [
+        {
+          "label": "champion",
+          "summary": {
+            "n": 200,
+            "safety_pass": 182,
+            "strict_all": 182,
+            "final_wp_reached": 190,
+            "strict_goal": 174,
+            "native_pass": 189,
+            "collisions_episodes": 2,
+            "fence_episodes": 2,
+            "effective_voyage": 0,
+            "effective_mission": 0,
+            "voyage_eligible": 0,
+            "voyage_completion_rate": 0,
+            "effective_mission_rate": 0,
+            "mean_low_speed_frac": 0,
+            "mean_min_hull_gap_m": 0,
+            "v6Score": 185.55,
+            "mean_max_xte_m": 0,
+            "mean_min_range_m": 0,
+            "mean_reward": 106.5,
+            "valScore": 185.55,
+            "fail_codes": {
+              "goal": 10,
+              "strict": 16
+            }
+          }
+        },
+        {
+          "label": "challenger_1_blind",
+          "summary": {
+            "n": 200,
+            "safety_pass": 183,
+            "strict_all": 183,
+            "final_wp_reached": 190,
+            "strict_goal": 175,
+            "native_pass": 189,
+            "collisions_episodes": 2,
+            "fence_episodes": 2,
+            "effective_voyage": 0,
+            "effective_mission": 0,
+            "voyage_eligible": 0,
+            "voyage_completion_rate": 0,
+            "effective_mission_rate": 0,
+            "mean_low_speed_frac": 0,
+            "mean_min_hull_gap_m": 0,
+            "v6Score": 186.5,
+            "mean_max_xte_m": 0,
+            "mean_min_range_m": 0,
+            "mean_reward": 107.25,
+            "valScore": 186.5,
+            "fail_codes": {
+              "goal": 10,
+              "strict": 15
+            }
+          }
+        },
+        {
+          "label": "challenger_2_blind",
+          "summary": {
+            "n": 200,
+            "safety_pass": 182,
+            "strict_all": 182,
+            "final_wp_reached": 190,
+            "strict_goal": 174,
+            "native_pass": 189,
+            "collisions_episodes": 2,
+            "fence_episodes": 2,
+            "effective_voyage": 0,
+            "effective_mission": 0,
+            "voyage_eligible": 0,
+            "voyage_completion_rate": 0,
+            "effective_mission_rate": 0,
+            "mean_low_speed_frac": 0,
+            "mean_min_hull_gap_m": 0,
+            "v6Score": 185.55,
+            "mean_max_xte_m": 0,
+            "mean_min_range_m": 0,
+            "mean_reward": 106.5,
+            "valScore": 185.55,
+            "fail_codes": {
+              "goal": 10,
+              "strict": 16
+            }
+          }
+        }
+      ],
+      "champion_val_families": {
+        "R1_track_env": {
+          "n": 23,
+          "safety": 23,
+          "strict": 23,
+          "goal": 22,
+          "strict_goal": 22,
+          "col": 0,
+          "fence": 0
+        },
+        "R2_colregs_single": {
+          "n": 23,
+          "safety": 20,
+          "strict": 20,
+          "goal": 23,
+          "strict_goal": 20,
+          "col": 0,
+          "fence": 0
+        },
+        "R3_multi_ship": {
+          "n": 22,
+          "safety": 17,
+          "strict": 17,
+          "goal": 22,
+          "strict_goal": 17,
+          "col": 0,
+          "fence": 0
+        },
+        "R4_narrow_channel": {
+          "n": 22,
+          "safety": 19,
+          "strict": 19,
+          "goal": 19,
+          "strict_goal": 18,
+          "col": 0,
+          "fence": 2
+        },
+        "R5_fishing_farm": {
+          "n": 22,
+          "safety": 22,
+          "strict": 22,
+          "goal": 22,
+          "strict_goal": 22,
+          "col": 0,
+          "fence": 0
+        },
+        "R6_sensor_act_fault": {
+          "n": 22,
+          "safety": 21,
+          "strict": 21,
+          "goal": 18,
+          "strict_goal": 17,
+          "col": 0,
+          "fence": 0
+        },
+        "R7_adversarial_turn": {
+          "n": 22,
+          "safety": 22,
+          "strict": 22,
+          "goal": 22,
+          "strict_goal": 22,
+          "col": 0,
+          "fence": 0
+        },
+        "R8_fog_high_sea": {
+          "n": 22,
+          "safety": 16,
+          "strict": 16,
+          "goal": 22,
+          "strict_goal": 16,
+          "col": 2,
+          "fence": 0
+        },
+        "R9_mmg_mismatch": {
+          "n": 22,
+          "safety": 22,
+          "strict": 22,
+          "goal": 20,
+          "strict_goal": 20,
+          "col": 0,
+          "fence": 0
+        }
+      },
+      "champion_val_fail_codes": {
+        "goal": 10,
+        "strict": 16
+      },
+      "usv30_champion": {
+        "n": 90,
+        "safety_pass": 89,
+        "strict_all": 89,
+        "final_wp_reached": 81,
+        "strict_goal": 80,
+        "native_pass": 90,
+        "collisions_episodes": 0,
+        "fence_episodes": 0,
+        "effective_voyage": 80,
+        "effective_mission": 89,
+        "voyage_eligible": 81,
+        "voyage_completion_rate": 0.9877,
+        "effective_mission_rate": 0.9889,
+        "mean_low_speed_frac": 0.0024,
+        "mean_min_hull_gap_m": 299.3,
+        "v6Score": 233.897,
+        "mean_max_xte_m": 37.7,
+        "mean_min_range_m": 305.9,
+        "mean_reward": 176.99,
+        "valScore": 197.389,
+        "fail_codes": {
+          "cpa": 1,
+          "goal": 9
+        }
+      },
+      "protocol": 6,
+      "blind_n": 200,
+      "blind_gate": {
+        "blind_n": 200,
+        "core_n": 60,
+        "champion_blind_valScore": 185.55,
+        "candidates": [
+          {
+            "label": "challenger_1_blind",
+            "blind_pass": false,
+            "channel": "rejected",
+            "reasons": [
+              "未达统计显著：差值 0.95 分（CI下界 0），净增到港 0 局（需>=3）"
+            ],
+            "usv_gate": null,
+            "ood_gate": null,
+            "mean_diff_valScore": 0.95,
+            "ci_low95_valScore": 0,
+            "ci_low95_cluster": 0,
+            "net_goal_gain": 0,
+            "safety_channel": {
+              "pass": false,
+              "channel": "rejected",
+              "reasons": [
+                "净安全通道未满足（需净安全>=3、场景族零退化、均值>0）"
+              ]
+            }
+          },
+          {
+            "label": "challenger_2_blind",
+            "blind_pass": false,
+            "channel": "rejected",
+            "reasons": [
+              "未达统计显著：差值 0 分（CI下界 0），净增到港 0 局（需>=3）"
+            ],
+            "usv_gate": null,
+            "ood_gate": null,
+            "mean_diff_valScore": 0,
+            "ci_low95_valScore": 0,
+            "ci_low95_cluster": 0,
+            "net_goal_gain": 0,
+            "safety_channel": {
+              "pass": false,
+              "channel": "rejected",
+              "reasons": [
+                "净安全通道未满足（需净安全>=3、场景族零退化、均值>0）"
+              ]
+            }
+          }
+        ]
+      },
+      "ood_gate": {
+        "checked": false,
+        "n": 60,
+        "generation": 45,
+        "sensor_seed_offset": 75895,
+        "seed_range_min": 150000000,
+        "seed_range_max": 290000000,
+        "intensity_range": [
+          0.3,
+          0.72
+        ],
+        "max_cand_collision_ep": 2,
+        "max_cand_fence_ep": 2,
+        "candidates": []
+      },
+      "bridge_build_id": "bridge-v6-20261228-l0hull-cpa-ap9-final-default",
+      "fam_weights": [
+        0.593,
+        0.899,
+        1.891,
+        1.056,
+        0.811,
+        1.445,
+        2.242,
+        2.338,
+        2.58
+      ],
+      "hard_archive_size": 160,
+      "injected_used": 0
+    },
+    {
+      "gen": 46,
+      "ts": "2027-01-01T03:04:04.416Z",
+      "promoted": false,
+      "winner_label": "incumbent_retained",
+      "mut_scale": 0.06,
+      "train_champion_valScore": 168.125,
+      "validation": [
+        {
+          "label": "champion",
+          "summary": {
+            "n": 200,
+            "safety_pass": 182,
+            "strict_all": 182,
+            "final_wp_reached": 190,
+            "strict_goal": 174,
+            "native_pass": 189,
+            "collisions_episodes": 2,
+            "fence_episodes": 2,
+            "effective_voyage": 0,
+            "effective_mission": 0,
+            "voyage_eligible": 0,
+            "voyage_completion_rate": 0,
+            "effective_mission_rate": 0,
+            "mean_low_speed_frac": 0,
+            "mean_min_hull_gap_m": 0,
+            "v6Score": 185.55,
+            "mean_max_xte_m": 0,
+            "mean_min_range_m": 0,
+            "mean_reward": 106.5,
+            "valScore": 185.55,
+            "fail_codes": {
+              "goal": 10,
+              "strict": 16
+            }
+          }
+        },
+        {
+          "label": "challenger_1_blind",
+          "summary": {
+            "n": 200,
+            "safety_pass": 181,
+            "strict_all": 181,
+            "final_wp_reached": 191,
+            "strict_goal": 174,
+            "native_pass": 188,
+            "collisions_episodes": 2,
+            "fence_episodes": 2,
+            "effective_voyage": 0,
+            "effective_mission": 0,
+            "voyage_eligible": 0,
+            "voyage_completion_rate": 0,
+            "effective_mission_rate": 0,
+            "mean_low_speed_frac": 0,
+            "mean_min_hull_gap_m": 0,
+            "v6Score": 184.875,
+            "mean_max_xte_m": 0,
+            "mean_min_range_m": 0,
+            "mean_reward": 105.75,
+            "valScore": 184.875,
+            "fail_codes": {
+              "goal": 9,
+              "strict": 17
+            }
+          }
+        },
+        {
+          "label": "challenger_2_blind",
+          "summary": {
+            "n": 200,
+            "safety_pass": 180,
+            "strict_all": 179,
+            "final_wp_reached": 190,
+            "strict_goal": 171,
+            "native_pass": 189,
+            "collisions_episodes": 1,
+            "fence_episodes": 2,
+            "effective_voyage": 0,
+            "effective_mission": 0,
+            "voyage_eligible": 0,
+            "voyage_completion_rate": 0,
+            "effective_mission_rate": 0,
+            "mean_low_speed_frac": 0,
+            "mean_min_hull_gap_m": 0,
+            "v6Score": 183.2,
+            "mean_max_xte_m": 0,
+            "mean_min_range_m": 0,
+            "mean_reward": 105,
+            "valScore": 183.2,
+            "fail_codes": {
+              "goal": 10,
+              "strict": 19
+            }
+          }
+        }
+      ],
+      "champion_val_families": {
+        "R1_track_env": {
+          "n": 23,
+          "safety": 23,
+          "strict": 23,
+          "goal": 22,
+          "strict_goal": 22,
+          "col": 0,
+          "fence": 0
+        },
+        "R2_colregs_single": {
+          "n": 23,
+          "safety": 20,
+          "strict": 20,
+          "goal": 23,
+          "strict_goal": 20,
+          "col": 0,
+          "fence": 0
+        },
+        "R3_multi_ship": {
+          "n": 22,
+          "safety": 17,
+          "strict": 17,
+          "goal": 22,
+          "strict_goal": 17,
+          "col": 0,
+          "fence": 0
+        },
+        "R4_narrow_channel": {
+          "n": 22,
+          "safety": 19,
+          "strict": 19,
+          "goal": 19,
+          "strict_goal": 18,
+          "col": 0,
+          "fence": 2
+        },
+        "R5_fishing_farm": {
+          "n": 22,
+          "safety": 22,
+          "strict": 22,
+          "goal": 22,
+          "strict_goal": 22,
+          "col": 0,
+          "fence": 0
+        },
+        "R6_sensor_act_fault": {
+          "n": 22,
+          "safety": 21,
+          "strict": 21,
+          "goal": 18,
+          "strict_goal": 17,
+          "col": 0,
+          "fence": 0
+        },
+        "R7_adversarial_turn": {
+          "n": 22,
+          "safety": 22,
+          "strict": 22,
+          "goal": 22,
+          "strict_goal": 22,
+          "col": 0,
+          "fence": 0
+        },
+        "R8_fog_high_sea": {
+          "n": 22,
+          "safety": 16,
+          "strict": 16,
+          "goal": 22,
+          "strict_goal": 16,
+          "col": 2,
+          "fence": 0
+        },
+        "R9_mmg_mismatch": {
+          "n": 22,
+          "safety": 22,
+          "strict": 22,
+          "goal": 20,
+          "strict_goal": 20,
+          "col": 0,
+          "fence": 0
+        }
+      },
+      "champion_val_fail_codes": {
+        "goal": 10,
+        "strict": 16
+      },
+      "usv30_champion": {
+        "n": 90,
+        "safety_pass": 89,
+        "strict_all": 89,
+        "final_wp_reached": 81,
+        "strict_goal": 80,
+        "native_pass": 90,
+        "collisions_episodes": 0,
+        "fence_episodes": 0,
+        "effective_voyage": 80,
+        "effective_mission": 89,
+        "voyage_eligible": 81,
+        "voyage_completion_rate": 0.9877,
+        "effective_mission_rate": 0.9889,
+        "mean_low_speed_frac": 0.0024,
+        "mean_min_hull_gap_m": 299.3,
+        "v6Score": 233.897,
+        "mean_max_xte_m": 37.7,
+        "mean_min_range_m": 305.9,
+        "mean_reward": 176.99,
+        "valScore": 197.389,
+        "fail_codes": {
+          "cpa": 1,
+          "goal": 9
+        }
+      },
+      "protocol": 6,
+      "blind_n": 200,
+      "blind_gate": {
+        "blind_n": 200,
+        "core_n": 60,
+        "champion_blind_valScore": 185.55,
+        "candidates": [
+          {
+            "label": "challenger_1_blind",
+            "blind_pass": false,
+            "channel": "rejected",
+            "reasons": [
+              "盲测安全底线/场景族退化（安全通过或碰撞/越界劣于现任，或 2 个场景族安全下降）",
+              "盲测安全底线退化（净安全 -1 局）",
+              "2 个场景族安全通过数下降",
+              "未达统计显著：差值 -0.675 分（CI下界 -3.525），净增到港 1 局（需>=3）"
+            ],
+            "usv_gate": null,
+            "ood_gate": null,
+            "mean_diff_valScore": -0.675,
+            "ci_low95_valScore": -3.525,
+            "ci_low95_cluster": -3.525,
+            "net_goal_gain": 1,
+            "safety_channel": {
+              "pass": false,
+              "channel": "rejected",
+              "reasons": [
+                "净安全通道拒绝：碰撞或越界局数高于现任"
+              ]
+            }
+          },
+          {
+            "label": "challenger_2_blind",
+            "blind_pass": false,
+            "channel": "rejected",
+            "reasons": [
+              "盲测安全底线/场景族退化（安全通过或碰撞/越界劣于现任，或 2 个场景族安全下降）",
+              "盲测安全底线退化（净安全 -2 局）",
+              "2 个场景族安全通过数下降",
+              "未达统计显著：差值 -2.35 分（CI下界 -6.8），净增到港 0 局（需>=3）",
+              "有效任务完成局数低于现任（172 < 174）"
+            ],
+            "usv_gate": null,
+            "ood_gate": null,
+            "mean_diff_valScore": -2.35,
+            "ci_low95_valScore": -6.8,
+            "ci_low95_cluster": -6.225,
+            "net_goal_gain": 0,
+            "safety_channel": {
+              "pass": false,
+              "channel": "rejected",
+              "reasons": [
+                "净安全通道拒绝：碰撞或越界局数高于现任"
+              ]
+            }
+          }
+        ]
+      },
+      "ood_gate": {
+        "checked": false,
+        "n": 60,
+        "generation": 46,
+        "sensor_seed_offset": 76026,
+        "seed_range_min": 150000000,
+        "seed_range_max": 290000000,
+        "intensity_range": [
+          0.3,
+          0.72
+        ],
+        "max_cand_collision_ep": 2,
+        "max_cand_fence_ep": 2,
+        "candidates": []
+      },
+      "bridge_build_id": "bridge-v6-20261228-l0hull-cpa-ap9-final-default",
+      "fam_weights": [
+        0.557,
+        0.787,
+        2.701,
+        0.904,
+        0.937,
+        1.196,
+        1.794,
+        2.516,
+        2.373
+      ],
+      "hard_archive_size": 160,
+      "injected_used": 0
+    },
+    {
+      "gen": 47,
+      "ts": "2027-01-01T06:46:04.287Z",
+      "promoted": false,
+      "winner_label": "incumbent_retained",
+      "mut_scale": 0.06,
+      "train_champion_valScore": 181.25,
+      "validation": [
+        {
+          "label": "champion",
+          "summary": {
+            "n": 200,
+            "safety_pass": 182,
+            "strict_all": 182,
+            "final_wp_reached": 190,
+            "strict_goal": 174,
+            "native_pass": 189,
+            "collisions_episodes": 2,
+            "fence_episodes": 2,
+            "effective_voyage": 0,
+            "effective_mission": 0,
+            "voyage_eligible": 0,
+            "voyage_completion_rate": 0,
+            "effective_mission_rate": 0,
+            "mean_low_speed_frac": 0,
+            "mean_min_hull_gap_m": 0,
+            "v6Score": 185.55,
+            "mean_max_xte_m": 0,
+            "mean_min_range_m": 0,
+            "mean_reward": 106.5,
+            "valScore": 185.55,
+            "fail_codes": {
+              "goal": 10,
+              "strict": 16
+            }
+          }
+        },
+        {
+          "label": "challenger_1_blind",
+          "summary": {
+            "n": 200,
+            "safety_pass": 183,
+            "strict_all": 183,
+            "final_wp_reached": 190,
+            "strict_goal": 175,
+            "native_pass": 187,
+            "collisions_episodes": 4,
+            "fence_episodes": 2,
+            "effective_voyage": 0,
+            "effective_mission": 0,
+            "voyage_eligible": 0,
+            "voyage_completion_rate": 0,
+            "effective_mission_rate": 0,
+            "mean_low_speed_frac": 0,
+            "mean_min_hull_gap_m": 0,
+            "v6Score": 186.5,
+            "mean_max_xte_m": 0,
+            "mean_min_range_m": 0,
+            "mean_reward": 107.25,
+            "valScore": 186.5,
+            "fail_codes": {
+              "goal": 10,
+              "strict": 15
+            }
+          }
+        },
+        {
+          "label": "challenger_2_blind",
+          "summary": {
+            "n": 200,
+            "safety_pass": 182,
+            "strict_all": 182,
+            "final_wp_reached": 191,
+            "strict_goal": 175,
+            "native_pass": 190,
+            "collisions_episodes": 2,
+            "fence_episodes": 2,
+            "effective_voyage": 0,
+            "effective_mission": 0,
+            "voyage_eligible": 0,
+            "voyage_completion_rate": 0,
+            "effective_mission_rate": 0,
+            "mean_low_speed_frac": 0,
+            "mean_min_hull_gap_m": 0,
+            "v6Score": 185.825,
+            "mean_max_xte_m": 0,
+            "mean_min_range_m": 0,
+            "mean_reward": 106.5,
+            "valScore": 185.825,
+            "fail_codes": {
+              "strict": 16,
+              "goal": 9
+            }
+          }
+        }
+      ],
+      "champion_val_families": {
+        "R1_track_env": {
+          "n": 23,
+          "safety": 23,
+          "strict": 23,
+          "goal": 22,
+          "strict_goal": 22,
+          "col": 0,
+          "fence": 0
+        },
+        "R2_colregs_single": {
+          "n": 23,
+          "safety": 20,
+          "strict": 20,
+          "goal": 23,
+          "strict_goal": 20,
+          "col": 0,
+          "fence": 0
+        },
+        "R3_multi_ship": {
+          "n": 22,
+          "safety": 17,
+          "strict": 17,
+          "goal": 22,
+          "strict_goal": 17,
+          "col": 0,
+          "fence": 0
+        },
+        "R4_narrow_channel": {
+          "n": 22,
+          "safety": 19,
+          "strict": 19,
+          "goal": 19,
+          "strict_goal": 18,
+          "col": 0,
+          "fence": 2
+        },
+        "R5_fishing_farm": {
+          "n": 22,
+          "safety": 22,
+          "strict": 22,
+          "goal": 22,
+          "strict_goal": 22,
+          "col": 0,
+          "fence": 0
+        },
+        "R6_sensor_act_fault": {
+          "n": 22,
+          "safety": 21,
+          "strict": 21,
+          "goal": 18,
+          "strict_goal": 17,
+          "col": 0,
+          "fence": 0
+        },
+        "R7_adversarial_turn": {
+          "n": 22,
+          "safety": 22,
+          "strict": 22,
+          "goal": 22,
+          "strict_goal": 22,
+          "col": 0,
+          "fence": 0
+        },
+        "R8_fog_high_sea": {
+          "n": 22,
+          "safety": 16,
+          "strict": 16,
+          "goal": 22,
+          "strict_goal": 16,
+          "col": 2,
+          "fence": 0
+        },
+        "R9_mmg_mismatch": {
+          "n": 22,
+          "safety": 22,
+          "strict": 22,
+          "goal": 20,
+          "strict_goal": 20,
+          "col": 0,
+          "fence": 0
+        }
+      },
+      "champion_val_fail_codes": {
+        "goal": 10,
+        "strict": 16
+      },
+      "usv30_champion": {
+        "n": 90,
+        "safety_pass": 89,
+        "strict_all": 89,
+        "final_wp_reached": 81,
+        "strict_goal": 80,
+        "native_pass": 90,
+        "collisions_episodes": 0,
+        "fence_episodes": 0,
+        "effective_voyage": 80,
+        "effective_mission": 89,
+        "voyage_eligible": 81,
+        "voyage_completion_rate": 0.9877,
+        "effective_mission_rate": 0.9889,
+        "mean_low_speed_frac": 0.0024,
+        "mean_min_hull_gap_m": 299.3,
+        "v6Score": 233.897,
+        "mean_max_xte_m": 37.7,
+        "mean_min_range_m": 305.9,
+        "mean_reward": 176.99,
+        "valScore": 197.389,
+        "fail_codes": {
+          "cpa": 1,
+          "goal": 9
+        }
+      },
+      "protocol": 6,
+      "blind_n": 200,
+      "blind_gate": {
+        "blind_n": 200,
+        "core_n": 60,
+        "champion_blind_valScore": 185.55,
+        "candidates": [
+          {
+            "label": "challenger_1_blind",
+            "blind_pass": false,
+            "channel": "rejected",
+            "reasons": [
+              "盲测安全底线/场景族退化（安全通过或碰撞/越界劣于现任，或 0 个场景族安全下降）",
+              "盲测安全底线退化（净安全 1 局）",
+              "未达统计显著：差值 0.95 分（CI下界 -1.9），净增到港 0 局（需>=3）"
+            ],
+            "usv_gate": null,
+            "ood_gate": null,
+            "mean_diff_valScore": 0.95,
+            "ci_low95_valScore": -1.9,
+            "ci_low95_cluster": -1.9,
+            "net_goal_gain": 0,
+            "safety_channel": {
+              "pass": false,
+              "channel": "rejected",
+              "reasons": [
+                "净安全通道拒绝：碰撞或越界局数高于现任"
+              ]
+            }
+          },
+          {
+            "label": "challenger_2_blind",
+            "blind_pass": false,
+            "channel": "rejected",
+            "reasons": [
+              "盲测安全底线/场景族退化（安全通过或碰撞/越界劣于现任，或 2 个场景族安全下降）",
+              "2 个场景族安全通过数下降",
+              "未达统计显著：差值 0.275 分（CI下界 -3.525），净增到港 1 局（需>=3）"
+            ],
+            "usv_gate": null,
+            "ood_gate": null,
+            "mean_diff_valScore": 0.275,
+            "ci_low95_valScore": -3.525,
+            "ci_low95_cluster": -4.2,
+            "net_goal_gain": 1,
+            "safety_channel": {
+              "pass": false,
+              "channel": "rejected",
+              "reasons": [
+                "净安全通道未满足（需净安全>=3、场景族零退化、均值>0）"
+              ]
+            }
+          }
+        ]
+      },
+      "ood_gate": {
+        "checked": false,
+        "n": 60,
+        "generation": 47,
+        "sensor_seed_offset": 76157,
+        "seed_range_min": 150000000,
+        "seed_range_max": 290000000,
+        "intensity_range": [
+          0.3,
+          0.72
+        ],
+        "max_cand_collision_ep": 2,
+        "max_cand_fence_ep": 2,
+        "candidates": []
+      },
+      "bridge_build_id": "bridge-v6-20261228-l0hull-cpa-ap9-final-default",
+      "fam_weights": [
+        0.53,
+        0.703,
+        2.788,
+        0.791,
+        1.141,
+        1.01,
+        1.458,
+        2.216,
+        2.217
+      ],
+      "hard_archive_size": 160,
+      "injected_used": 0
+    },
+    {
+      "gen": 48,
+      "ts": "2027-01-01T10:28:04.251Z",
+      "promoted": false,
+      "winner_label": "incumbent_retained",
+      "mut_scale": 0.06,
+      "train_champion_valScore": 173.75,
+      "validation": [
+        {
+          "label": "champion",
+          "summary": {
+            "n": 200,
+            "safety_pass": 182,
+            "strict_all": 182,
+            "final_wp_reached": 190,
+            "strict_goal": 174,
+            "native_pass": 189,
+            "collisions_episodes": 2,
+            "fence_episodes": 2,
+            "effective_voyage": 0,
+            "effective_mission": 0,
+            "voyage_eligible": 0,
+            "voyage_completion_rate": 0,
+            "effective_mission_rate": 0,
+            "mean_low_speed_frac": 0,
+            "mean_min_hull_gap_m": 0,
+            "v6Score": 185.55,
+            "mean_max_xte_m": 0,
+            "mean_min_range_m": 0,
+            "mean_reward": 106.5,
+            "valScore": 185.55,
+            "fail_codes": {
+              "goal": 10,
+              "strict": 16
+            }
+          }
+        },
+        {
+          "label": "challenger_1_blind",
+          "summary": {
+            "n": 200,
+            "safety_pass": 183,
+            "strict_all": 183,
+            "final_wp_reached": 190,
+            "strict_goal": 175,
+            "native_pass": 188,
+            "collisions_episodes": 5,
+            "fence_episodes": 2,
+            "effective_voyage": 0,
+            "effective_mission": 0,
+            "voyage_eligible": 0,
+            "voyage_completion_rate": 0,
+            "effective_mission_rate": 0,
+            "mean_low_speed_frac": 0,
+            "mean_min_hull_gap_m": 0,
+            "v6Score": 186.5,
+            "mean_max_xte_m": 0,
+            "mean_min_range_m": 0,
+            "mean_reward": 107.25,
+            "valScore": 186.5,
+            "fail_codes": {
+              "strict": 15,
+              "goal": 10
+            }
+          }
+        },
+        {
+          "label": "challenger_2_blind",
+          "summary": {
+            "n": 200,
+            "safety_pass": 182,
+            "strict_all": 181,
+            "final_wp_reached": 190,
+            "strict_goal": 175,
+            "native_pass": 187,
+            "collisions_episodes": 3,
+            "fence_episodes": 2,
+            "effective_voyage": 0,
+            "effective_mission": 0,
+            "voyage_eligible": 0,
+            "voyage_completion_rate": 0,
+            "effective_mission_rate": 0,
+            "mean_low_speed_frac": 0,
+            "mean_min_hull_gap_m": 0,
+            "v6Score": 185.5,
+            "mean_max_xte_m": 0,
+            "mean_min_range_m": 0,
+            "mean_reward": 106.5,
+            "valScore": 185.5,
+            "fail_codes": {
+              "strict": 15,
+              "goal": 10
+            }
+          }
+        }
+      ],
+      "champion_val_families": {
+        "R1_track_env": {
+          "n": 23,
+          "safety": 23,
+          "strict": 23,
+          "goal": 22,
+          "strict_goal": 22,
+          "col": 0,
+          "fence": 0
+        },
+        "R2_colregs_single": {
+          "n": 23,
+          "safety": 20,
+          "strict": 20,
+          "goal": 23,
+          "strict_goal": 20,
+          "col": 0,
+          "fence": 0
+        },
+        "R3_multi_ship": {
+          "n": 22,
+          "safety": 17,
+          "strict": 17,
+          "goal": 22,
+          "strict_goal": 17,
+          "col": 0,
+          "fence": 0
+        },
+        "R4_narrow_channel": {
+          "n": 22,
+          "safety": 19,
+          "strict": 19,
+          "goal": 19,
+          "strict_goal": 18,
+          "col": 0,
+          "fence": 2
+        },
+        "R5_fishing_farm": {
+          "n": 22,
+          "safety": 22,
+          "strict": 22,
+          "goal": 22,
+          "strict_goal": 22,
+          "col": 0,
+          "fence": 0
+        },
+        "R6_sensor_act_fault": {
+          "n": 22,
+          "safety": 21,
+          "strict": 21,
+          "goal": 18,
+          "strict_goal": 17,
+          "col": 0,
+          "fence": 0
+        },
+        "R7_adversarial_turn": {
+          "n": 22,
+          "safety": 22,
+          "strict": 22,
+          "goal": 22,
+          "strict_goal": 22,
+          "col": 0,
+          "fence": 0
+        },
+        "R8_fog_high_sea": {
+          "n": 22,
+          "safety": 16,
+          "strict": 16,
+          "goal": 22,
+          "strict_goal": 16,
+          "col": 2,
+          "fence": 0
+        },
+        "R9_mmg_mismatch": {
+          "n": 22,
+          "safety": 22,
+          "strict": 22,
+          "goal": 20,
+          "strict_goal": 20,
+          "col": 0,
+          "fence": 0
+        }
+      },
+      "champion_val_fail_codes": {
+        "goal": 10,
+        "strict": 16
+      },
+      "usv30_champion": {
+        "n": 90,
+        "safety_pass": 89,
+        "strict_all": 89,
+        "final_wp_reached": 81,
+        "strict_goal": 80,
+        "native_pass": 90,
+        "collisions_episodes": 0,
+        "fence_episodes": 0,
+        "effective_voyage": 80,
+        "effective_mission": 89,
+        "voyage_eligible": 81,
+        "voyage_completion_rate": 0.9877,
+        "effective_mission_rate": 0.9889,
+        "mean_low_speed_frac": 0.0024,
+        "mean_min_hull_gap_m": 299.3,
+        "v6Score": 233.897,
+        "mean_max_xte_m": 37.7,
+        "mean_min_range_m": 305.9,
+        "mean_reward": 176.99,
+        "valScore": 197.389,
+        "fail_codes": {
+          "cpa": 1,
+          "goal": 9
+        }
+      },
+      "protocol": 6,
+      "blind_n": 200,
+      "blind_gate": {
+        "blind_n": 200,
+        "core_n": 60,
+        "champion_blind_valScore": 185.55,
+        "candidates": [
+          {
+            "label": "challenger_1_blind",
+            "blind_pass": false,
+            "channel": "rejected",
+            "reasons": [
+              "盲测安全底线/场景族退化（安全通过或碰撞/越界劣于现任，或 2 个场景族安全下降）",
+              "盲测安全底线退化（净安全 1 局）",
+              "2 个场景族安全通过数下降",
+              "未达统计显著：差值 0.95 分（CI下界 -3.8），净增到港 0 局（需>=3）"
+            ],
+            "usv_gate": null,
+            "ood_gate": null,
+            "mean_diff_valScore": 0.95,
+            "ci_low95_valScore": -3.8,
+            "ci_low95_cluster": -4.75,
+            "net_goal_gain": 0,
+            "safety_channel": {
+              "pass": false,
+              "channel": "rejected",
+              "reasons": [
+                "净安全通道拒绝：碰撞或越界局数高于现任"
+              ]
+            }
+          },
+          {
+            "label": "challenger_2_blind",
+            "blind_pass": false,
+            "channel": "rejected",
+            "reasons": [
+              "盲测安全底线/场景族退化（安全通过或碰撞/越界劣于现任，或 2 个场景族安全下降）",
+              "盲测安全底线退化（净安全 0 局）",
+              "2 个场景族安全通过数下降",
+              "未达统计显著：差值 -0.05 分（CI下界 -4.775），净增到港 0 局（需>=3）"
+            ],
+            "usv_gate": null,
+            "ood_gate": null,
+            "mean_diff_valScore": -0.05,
+            "ci_low95_valScore": -4.775,
+            "ci_low95_cluster": -5.3,
+            "net_goal_gain": 0,
+            "safety_channel": {
+              "pass": false,
+              "channel": "rejected",
+              "reasons": [
+                "净安全通道拒绝：碰撞或越界局数高于现任"
+              ]
+            }
+          }
+        ]
+      },
+      "ood_gate": {
+        "checked": false,
+        "n": 60,
+        "generation": 48,
+        "sensor_seed_offset": 76288,
+        "seed_range_min": 150000000,
+        "seed_range_max": 290000000,
+        "intensity_range": [
+          0.3,
+          0.72
+        ],
+        "max_cand_collision_ep": 2,
+        "max_cand_fence_ep": 2,
+        "candidates": []
+      },
+      "bridge_build_id": "bridge-v6-20261228-l0hull-cpa-ap9-final-default",
+      "fam_weights": [
+        1.485,
+        0.64,
+        2.204,
+        0.706,
+        1.455,
+        1.086,
+        1.206,
+        1.937,
+        3.075
       ],
       "hard_archive_size": 160,
       "injected_used": 0
